@@ -156,10 +156,11 @@ export default async function handler(req, res) {
   if (req.method === "OPTIONS") return res.status(204).end();
   try {
     const route = req.query.route || [];
-    const parts = (Array.isArray(route) ? route : [route]).map(
-        decodeURIComponent,
-      ),
-      method = req.method;
+    const routeSegments = Array.isArray(route)
+      ? route.flatMap((segment) => String(segment).split("/"))
+      : String(route).split("/");
+    const parts = routeSegments.filter(Boolean).map(decodeURIComponent);
+    const method = req.method;
     if (parts[0] === 'youtube' && parts[1] === 'search' && method === 'GET') {
       const apiKey = process.env.YOUTUBE_API_KEY;
       if (!apiKey) return json(res, 503, { error: 'YouTube search is not configured. Add YOUTUBE_API_KEY to the server environment.' });
