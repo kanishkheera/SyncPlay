@@ -2,9 +2,14 @@ import { randomBytes } from "node:crypto";
 
 const memory =
   globalThis.__syncplayRooms || (globalThis.__syncplayRooms = new Map());
+const ownerRooms =
+  globalThis.__syncplayOwnerRooms ||
+  (globalThis.__syncplayOwnerRooms = new Map());
 const relatedCache =
   globalThis.__syncplayRelated || (globalThis.__syncplayRelated = new Map());
-const PRESENCE_TIMEOUT_MS = 15_000;
+const PRESENCE_TIMEOUT_MS = 20_000;
+const PRESENCE_WRITE_INTERVAL_MS = 10_000;
+const OWNER_ROOM_TTL_SECONDS = 30 * 24 * 60 * 60;
 const clean = (v, max) =>
   String(v ?? "")
     .replace(/[<>\u0000-\u001f]/g, "")
@@ -37,6 +42,22 @@ async function readRoom(roomId) {
       ? JSON.parse(result)
       : null;
 }
+async function readOwnerRoom(ownerId) {
+  const result = await redis(["GET", `syncplay:owner:${ownerId}`]);
+  return result === null
+    ? ownerRooms.get(ownerId) || null
+    : result
+      ? JSON.parse(result)
+      : null;
+}
+async function writeOwnerRoom(ownerId, mapping) {
+  ownerRooms.set(ownerId, mapping);
+  await redis([
+    "SET",
+    `syncplay:owner:${ownerId}`,
+    JSON.stringify(mapping),
+  ]);
+}
 async function writeRoom(room) {
   memory.set(room.id, room);
   const stored = await redis([
@@ -44,7 +65,7 @@ async function writeRoom(room) {
     `syncplay:room:${room.id}`,
     JSON.stringify(room),
     "EX",
-    86400,
+    room.ownerId ? OWNER_ROOM_TTL_SECONDS : 86400,
   ]);
   return stored;
 }
@@ -149,6 +170,10 @@ async function messagesAfter(roomId, after) {
 function json(res, status, data) {
   res.status(status).json(data);
 }
+function publicRoom(room) {
+  const { ownerId, ...visibleRoom } = room;
+  return visibleRoom;
+}
 export default async function handler(req, res) {
   const requestOrigin = req.headers.origin;
   const allowedOrigins = (process.env.CLIENT_ORIGIN || "*")
@@ -248,10 +273,48 @@ export default async function handler(req, res) {
     if (parts[0] !== "rooms") return json(res, 404, { error: "Not found." });
     if (parts[1] === "create" && method === "POST") {
       const hostName = clean(req.body?.name, 24);
+      const ownerId = clean(req.body?.ownerId, 64);
       if (!hostName)
         return json(res, 400, {
           error: "A name is required to create a room.",
         });
+      if (ownerId && ownerId.length < 16)
+        return json(res, 400, { error: "Invalid room owner identity." });
+      if (ownerId) {
+        const mapping = await readOwnerRoom(ownerId);
+        if (mapping?.roomId && mapping?.userId) {
+          const existingRoom = await readRoom(mapping.roomId);
+          if (existingRoom?.ownerId === ownerId) {
+            const now = Date.now();
+            let owner = existingRoom.participants.find(
+              (participant) => participant.id === mapping.userId,
+            );
+            if (!owner) {
+              owner = {
+                id: mapping.userId,
+                name: hostName,
+                isHost: true,
+                seenAt: now,
+              };
+              existingRoom.participants.push(owner);
+            }
+            owner.name = hostName;
+            owner.seenAt = now;
+            existingRoom.hostId = owner.id;
+            existingRoom.participants = existingRoom.participants.map(
+              (participant) => ({
+                ...participant,
+                isHost: participant.id === existingRoom.hostId,
+              }),
+            );
+            await writeRoom(existingRoom);
+            return json(res, 200, {
+              room: publicRoom(existingRoom),
+              userId: mapping.userId,
+            });
+          }
+        }
+      }
       let roomId = id();
       while (await readRoom(roomId)) roomId = id();
       const userId = randomBytes(12).toString("hex"),
@@ -263,12 +326,14 @@ export default async function handler(req, res) {
         };
       const room = {
         id: roomId,
+        ownerId: ownerId || null,
         hostId: userId,
         participants: [participant],
         playback: null,
       };
       await writeRoom(room);
-      return json(res, 201, { room, userId });
+      if (ownerId) await writeOwnerRoom(ownerId, { roomId, userId });
+      return json(res, 201, { room: publicRoom(room), userId });
     }
     const roomId = String(parts[1] || "").toUpperCase();
     if (parts[1] === "join" && method === "POST") {
@@ -294,7 +359,10 @@ export default async function handler(req, res) {
         returningUser.seenAt = Date.now();
         await writeRoom(room);
         await announceDepartures(room.id, departed);
-        return json(res, 200, { room, userId: returningUser.id });
+        return json(res, 200, {
+          room: publicRoom(room),
+          userId: returningUser.id,
+        });
       }
       const userId = randomBytes(12).toString("hex");
       room.participants.push({
@@ -305,7 +373,7 @@ export default async function handler(req, res) {
       });
       await writeRoom(room);
       await announceDepartures(room.id, departed);
-      return json(res, 200, { room, userId });
+      return json(res, 200, { room: publicRoom(room), userId });
     }
     if (!/^[A-Z0-9]{6}$/.test(roomId))
       return json(res, 400, { error: "Invalid room code." });
@@ -326,25 +394,49 @@ export default async function handler(req, res) {
       if (!departed.length)
         return json(res, 403, { error: "You are not a member of this room." });
       if (!room.participants.length) {
-        memory.delete(roomId);
-        await redis(["DEL", `syncplay:room:${roomId}`]);
-        await redis(["DEL", `syncplay:messages:${roomId}`]);
+        if (room.ownerId) {
+          if (room.playback)
+            room.playback = {
+              ...room.playback,
+              playing: false,
+              updatedAt: Date.now(),
+            };
+          await writeRoom(room);
+        } else {
+          memory.delete(roomId);
+          await redis(["DEL", `syncplay:room:${roomId}`]);
+          await redis(["DEL", `syncplay:messages:${roomId}`]);
+        }
         return json(res, 200, { ok: true, leftAt: Date.now() });
       }
       await writeRoom(room);
       await announceDepartures(roomId, departed);
-      return json(res, 200, { ok: true, leftAt: Date.now(), room });
+      return json(res, 200, {
+        ok: true,
+        leftAt: Date.now(),
+        room: publicRoom(room),
+      });
     }
     if (parts[2] === "state" && method === "GET") {
-      const userId = String(req.query.userId || ""),
-        p = room.participants.find((x) => x.id === userId);
-      if (p) {
+      const userId = String(req.query.userId || "");
+      const p = room.participants.find((x) => x.id === userId);
+      const originalRoster = room.participants
+        .map((participant) => participant.id)
+        .join(",");
+      let presenceChanged = false;
+      if (p && Date.now() - p.seenAt >= PRESENCE_WRITE_INTERVAL_MS) {
         p.seenAt = Date.now();
-        const departed = pruneParticipants(room, userId);
+        presenceChanged = true;
+      }
+      const departed = pruneParticipants(room, userId);
+      const rosterChanged =
+        originalRoster !==
+        room.participants.map((participant) => participant.id).join(",");
+      if (presenceChanged || departed.length || rosterChanged) {
         await writeRoom(room);
         await announceDepartures(roomId, departed);
       }
-      return json(res, 200, { room });
+      return json(res, 200, { room: publicRoom(room) });
     }
     if (parts[2] === "chat" && method === "POST") {
       const user = room.participants.find((p) => p.id === req.body?.userId);

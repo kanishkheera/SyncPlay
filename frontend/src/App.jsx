@@ -6,6 +6,16 @@ import { RoomPanel } from "./components/RoomPanel.jsx";
 import VideoSearch from "./components/VideoSearch.jsx";
 import { request } from "./lib/api.js";
 
+function getOrCreateOwnerId() {
+  const existing = localStorage.getItem("syncplay-owner-id");
+  if (existing) return existing;
+  const ownerId =
+    globalThis.crypto?.randomUUID?.() ||
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  localStorage.setItem("syncplay-owner-id", ownerId);
+  return ownerId;
+}
+
 function useRoom() {
   const [room, setRoom] = useState(null);
   const [name, setName] = useState(
@@ -59,12 +69,12 @@ function useRoom() {
 
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 1800);
+    const timer = setInterval(refresh, 5000);
     return () => clearInterval(timer);
   }, [refresh]);
   useEffect(() => {
     pollMessages();
-    const timer = setInterval(pollMessages, 900);
+    const timer = setInterval(pollMessages, 2500);
     return () => clearInterval(timer);
   }, [pollMessages]);
 
@@ -77,6 +87,7 @@ function useRoom() {
     if (kind === "join" && previousRoom?.id === requestedId)
       return { room: previousRoom, userId: previousRoom.userId };
     const body = { ...payload, name: requiredName };
+    if (kind === "create") body.ownerId = getOrCreateOwnerId();
     if (kind === "join") {
       const returningUserId = localStorage.getItem(
         `syncplay-user-${requestedId}`,
@@ -401,7 +412,7 @@ export default function App() {
       if (!playerReadyRef.current || !player) return;
       if (isHostRef.current && player.getVideoData?.()?.video_id)
         publishRef.current();
-    }, 1800);
+    }, 2500);
     return () => clearInterval(timer);
   }, []);
 
