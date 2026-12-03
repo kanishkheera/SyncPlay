@@ -6,8 +6,10 @@ export async function request(path, options = {}) {
       ...options,
       headers: { 'content-type': 'application/json', ...(options.headers || {}) },
     });
-  } catch {
-    throw new Error('Cannot reach the SyncPlay API. Start the frontend with `npm run dev` from the frontend folder, or set VITE_API_BASE_URL to your deployed backend.');
+  } catch (error) {
+    throw new Error(
+      `Cannot reach the SyncPlay API at ${apiBase}. Check that VITE_API_BASE_URL is the deployed backend URL ending in /api, that the backend deployment is available, and that its CLIENT_ORIGIN matches this site's origin. Browser detail: ${error.message || 'request blocked.'}`,
+    );
   }
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {

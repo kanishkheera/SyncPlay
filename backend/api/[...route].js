@@ -130,9 +130,26 @@ function json(res, status, data) {
   res.status(status).json(data);
 }
 export default async function handler(req, res) {
+  const requestOrigin = req.headers.origin;
+  const allowedOrigins = (process.env.CLIENT_ORIGIN || "*")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  const allowedOrigin = allowedOrigins.find((origin) => {
+    if (origin === "*") return true;
+    try {
+      return new URL(origin).origin === requestOrigin;
+    } catch {
+      return false;
+    }
+  });
   res.setHeader(
     "Access-Control-Allow-Origin",
-    process.env.CLIENT_ORIGIN || "*",
+    allowedOrigin === "*" || !allowedOrigin
+      ? allowedOrigins.includes("*") || !allowedOrigins.length
+        ? "*"
+        : allowedOrigins[0]
+      : requestOrigin,
   );
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
