@@ -25,6 +25,7 @@ function useRoom() {
   const [joinedAt, setJoinedAt] = useState(null);
   const [online, setOnline] = useState(false);
   const cursor = useRef("");
+  const refreshSequence = useRef(0);
   const roomRef = useRef(room);
   roomRef.current = room;
 
@@ -35,9 +36,14 @@ function useRoom() {
         return;
       }
       const activeRoom = roomRef.current;
+      const requestId = ++refreshSequence.current;
       const uid = localStorage.getItem(`syncplay-user-${activeRoom.id}`) || "";
       const data = await request(`rooms/${activeRoom.id}/state?userId=${uid}`);
-      if (roomRef.current?.id !== activeRoom.id) return;
+      if (
+        requestId !== refreshSequence.current ||
+        roomRef.current?.id !== activeRoom.id
+      )
+        return;
       setOnline(true);
       setRoom({ ...data.room, userId: uid });
     } catch {
@@ -70,7 +76,14 @@ function useRoom() {
   useEffect(() => {
     refresh();
     const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
+    const refreshWhenVisible = () => {
+      if (!document.hidden) refresh();
+    };
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
   }, [refresh]);
   useEffect(() => {
     pollMessages();
@@ -111,6 +124,7 @@ function useRoom() {
       }
       localStorage.removeItem(`syncplay-user-${previousRoom.id}`);
     }
+    refreshSequence.current += 1;
     setRoom({ ...data.room, userId: data.userId });
     setMessages([]);
     cursor.current = "";
@@ -153,6 +167,7 @@ function useRoom() {
         userId: localStorage.getItem(`syncplay-user-${activeRoom.id}`),
       }),
     });
+    refreshSequence.current += 1;
     localStorage.removeItem(`syncplay-user-${activeRoom.id}`);
     setRoom(null);
     setMessages([]);
@@ -205,6 +220,7 @@ export default function App() {
   const playerMountRef = useRef(null);
   const videoWrapRef = useRef(null);
   const playerReadyRef = useRef(false);
+  const playbackPublishInFlightRef = useRef(false);
   const roomRef = useRef(room);
   roomRef.current = room;
   const isHost = !!room && !!room.userId && room.userId === room.hostId;
@@ -273,6 +289,7 @@ export default function App() {
     const activeRoom = roomRef.current;
     const player = playerRef.current;
     if (
+      playbackPublishInFlightRef.current ||
       !activeRoom ||
       activeRoom.userId !== activeRoom.hostId ||
       videoRemovedRef.current ||
@@ -291,6 +308,7 @@ export default function App() {
       playing: player.getPlayerState?.() === window.YT.PlayerState.PLAYING,
       ...overrides,
     };
+    playbackPublishInFlightRef.current = true;
     try {
       await request(`rooms/${activeRoom.id}/playback`, {
         method: "POST",
@@ -298,6 +316,8 @@ export default function App() {
       });
     } catch (error) {
       notifyRef.current(error.message);
+    } finally {
+      playbackPublishInFlightRef.current = false;
     }
   }, []);
   const publishRef = useRef(publishPlayback);
@@ -305,6 +325,10 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    if (!room?.id)
+      return () => {
+        active = false;
+      };
     const initPlayer = () => {
       if (
         !active ||
@@ -332,20 +356,26 @@ export default function App() {
         },
         events: {
           onReady: () => {
+            if (!active) return;
             playerReadyRef.current = true;
             setPlayerReady(true);
           },
           onStateChange: (event) => {
+            if (!active) return;
             if (
               isHostRef.current &&
               [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.ENDED].includes(event.data)
             )
-              publishRef.current();
+              publishRef.current({
+                playing: event.data === window.YT.PlayerState.PLAYING,
+              });
           },
-          onError: () =>
-            notifyRef.current(
-              "This video cannot be embedded. Try another YouTube video.",
-            ),
+          onError: () => {
+            if (active)
+              notifyRef.current(
+                "This video cannot be embedded. Try another YouTube video.",
+              );
+          },
         },
       });
     };
@@ -371,7 +401,7 @@ export default function App() {
       playerReadyRef.current = false;
       setPlayerReady(false);
     };
-  }, [isHost]);
+  }, [room?.id, isHost]);
 
   const state = room?.playback;
   useEffect(() => {

@@ -5,9 +5,12 @@ const memory =
 const ownerRooms =
   globalThis.__syncplayOwnerRooms ||
   (globalThis.__syncplayOwnerRooms = new Map());
+const roomLockTails =
+  globalThis.__syncplayRoomLockTails ||
+  (globalThis.__syncplayRoomLockTails = new Map());
 const relatedCache =
   globalThis.__syncplayRelated || (globalThis.__syncplayRelated = new Map());
-const PRESENCE_TIMEOUT_MS = 20_000;
+const PRESENCE_TIMEOUT_MS = 60_000;
 const PRESENCE_WRITE_INTERVAL_MS = 10_000;
 const OWNER_ROOM_TTL_SECONDS = 30 * 24 * 60 * 60;
 const clean = (v, max) =>
@@ -33,6 +36,56 @@ async function redis(command) {
   if (!response.ok || result.error)
     throw new Error(result.error || "Redis request failed");
   return result.result;
+}
+async function acquireLocalLock(key) {
+  const previous = roomLockTails.get(key) || Promise.resolve();
+  let unlock;
+  const current = new Promise((resolve) => {
+    unlock = resolve;
+  });
+  const tail = previous.then(() => current);
+  roomLockTails.set(key, tail);
+  await previous;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    unlock();
+    if (roomLockTails.get(key) === tail) roomLockTails.delete(key);
+  };
+}
+async function acquireLock(key) {
+  if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN)
+    return acquireLocalLock(key);
+  const lockKey = `syncplay:lock:${key}`;
+  const token = randomBytes(12).toString("hex");
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const acquired = await redis([
+      "SET",
+      lockKey,
+      token,
+      "NX",
+      "PX",
+      10000,
+    ]);
+    if (acquired === "OK") {
+      return async () => {
+        try {
+          await redis([
+            "EVAL",
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            1,
+            lockKey,
+            token,
+          ]);
+        } catch {
+          // The lock expires automatically if Redis cannot release it.
+        }
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("Room is busy. Please retry in a moment.");
 }
 async function readRoom(roomId) {
   const result = await redis(["GET", `syncplay:room:${roomId}`]);
@@ -82,27 +135,14 @@ async function saveMessage(roomId, message) {
     if (room) (room.messages ||= []).unshift(message);
   }
 }
-function pruneParticipants(room, preferredUserId = '') {
+function pruneParticipants(room) {
   const now = Date.now();
   const departed = room.participants.filter((p) => now - p.seenAt >= PRESENCE_TIMEOUT_MS);
   room.participants = room.participants.filter((p) => now - p.seenAt < PRESENCE_TIMEOUT_MS);
   if (departed.some((p) => p.id === room.hostId)) {
     promoteHost(room);
   }
-  const host = room.participants.find((p) => p.id === room.hostId);
-  const guestsByName = new Map();
-  for (const participant of room.participants) {
-    if (participant.id === room.hostId) continue;
-    const nameKey = participant.name.trim().toLocaleLowerCase();
-    const current = guestsByName.get(nameKey);
-    if (!current || participant.id === preferredUserId || (current.id !== preferredUserId && participant.seenAt > current.seenAt)) {
-      guestsByName.set(nameKey, participant);
-    }
-  }
-  room.participants = [
-    ...(host ? [host] : []),
-    ...guestsByName.values(),
-  ].map((p) => ({
+  room.participants = room.participants.map((p) => ({
     ...p,
     isHost: p.id === room.hostId,
   }));
@@ -149,7 +189,7 @@ async function announceDepartures(roomId, participants) {
       kind: "system",
       name: "SyncPlay",
       text: participant.isHost
-        ? `Host ${participant.name} left the room. Playback stopped.`
+        ? `Host ${participant.name} left the room. The next listener can control playback.`
         : `${participant.name} left the room`,
       at: Date.now(),
     });
@@ -199,6 +239,7 @@ export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   if (req.method === "OPTIONS") return res.status(204).end();
+  let releaseLock;
   try {
     const route = req.query.route || [];
     const routeSegments = Array.isArray(route)
@@ -217,6 +258,26 @@ export default async function handler(req, res) {
           "Live room sync requires Upstash Redis. Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in the backend Vercel project's Production environment, then redeploy.",
       });
     }
+    let lockKey = "";
+    if (parts[0] === "rooms" && parts[1] === "create" && method === "POST") {
+      const ownerId = clean(req.body?.ownerId, 64);
+      if (ownerId) lockKey = `owner:${ownerId}`;
+    } else if (
+      parts[0] === "rooms" &&
+      parts[1] === "join" &&
+      method === "POST"
+    ) {
+      const target = String(req.body?.roomId || "").toUpperCase();
+      if (/^[A-Z0-9]{6}$/.test(target)) lockKey = `room:${target}`;
+    } else if (
+      parts[0] === "rooms" &&
+      ["state", "leave", "chat", "playback"].includes(parts[2]) &&
+      (parts[2] === "state" ? method === "GET" : method === "POST")
+    ) {
+      const roomId = String(parts[1] || "").toUpperCase();
+      if (/^[A-Z0-9]{6}$/.test(roomId)) lockKey = `room:${roomId}`;
+    }
+    if (lockKey) releaseLock = await acquireLock(lockKey);
     if (parts[0] === 'youtube' && parts[1] === 'search' && method === 'GET') {
       const apiKey = process.env.YOUTUBE_API_KEY;
       if (!apiKey) return json(res, 503, { error: 'YouTube search is not configured. Add YOUTUBE_API_KEY to the server environment.' });
@@ -351,9 +412,10 @@ export default async function handler(req, res) {
           error: "Room not found. Ask the host to create a room first.",
         });
       const returningId = clean(req.body?.userId, 64);
-      const departed = pruneParticipants(room, returningId);
-      const returningUser = (returningId && room.participants.find((p) => p.id === returningId)) ||
-        room.participants.find((p) => p.id !== room.hostId && p.name.trim().toLocaleLowerCase() === guestName.toLocaleLowerCase());
+      const departed = pruneParticipants(room);
+      const returningUser = returningId
+        ? room.participants.find((p) => p.id === returningId)
+        : null;
       if (returningUser) {
         returningUser.name = guestName;
         returningUser.seenAt = Date.now();
@@ -428,7 +490,7 @@ export default async function handler(req, res) {
         p.seenAt = Date.now();
         presenceChanged = true;
       }
-      const departed = pruneParticipants(room, userId);
+      const departed = pruneParticipants(room);
       const rosterChanged =
         originalRoster !==
         room.participants.map((participant) => participant.id).join(",");
@@ -473,5 +535,7 @@ export default async function handler(req, res) {
     return json(res, 404, { error: "Not found." });
   } catch (error) {
     return json(res, 500, { error: error.message || "Server error." });
+  } finally {
+    if (releaseLock) await releaseLock();
   }
 }
