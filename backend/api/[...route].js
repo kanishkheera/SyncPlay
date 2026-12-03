@@ -1,0 +1,336 @@
+import { randomBytes } from "node:crypto";
+
+const memory =
+  globalThis.__syncplayRooms || (globalThis.__syncplayRooms = new Map());
+const relatedCache =
+  globalThis.__syncplayRelated || (globalThis.__syncplayRelated = new Map());
+const PRESENCE_TIMEOUT_MS = 15_000;
+const clean = (v, max) =>
+  String(v ?? "")
+    .replace(/[<>\u0000-\u001f]/g, "")
+    .trim()
+    .slice(0, max);
+const id = () => randomBytes(3).toString("hex").toUpperCase();
+
+async function redis(command) {
+  const url = process.env.UPSTASH_REDIS_REST_URL,
+    token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) return null;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(command),
+  });
+  const result = await response.json();
+  if (!response.ok || result.error)
+    throw new Error(result.error || "Redis request failed");
+  return result.result;
+}
+async function readRoom(roomId) {
+  const result = await redis(["GET", `syncplay:room:${roomId}`]);
+  return result === null
+    ? memory.get(roomId) || null
+    : result
+      ? JSON.parse(result)
+      : null;
+}
+async function writeRoom(room) {
+  memory.set(room.id, room);
+  const stored = await redis([
+    "SET",
+    `syncplay:room:${room.id}`,
+    JSON.stringify(room),
+    "EX",
+    86400,
+  ]);
+  return stored;
+}
+async function saveMessage(roomId, message) {
+  const stored = await redis([
+    "LPUSH",
+    `syncplay:messages:${roomId}`,
+    JSON.stringify(message),
+  ]);
+  await redis(["LTRIM", `syncplay:messages:${roomId}`, 0, 99]);
+  await redis(["EXPIRE", `syncplay:messages:${roomId}`, 86400]);
+  if (stored === null) {
+    const room = memory.get(roomId);
+    if (room) (room.messages ||= []).unshift(message);
+  }
+}
+function pruneParticipants(room, preferredUserId = '') {
+  const now = Date.now();
+  const departed = room.participants.filter((p) => now - p.seenAt >= PRESENCE_TIMEOUT_MS);
+  room.participants = room.participants.filter((p) => now - p.seenAt < PRESENCE_TIMEOUT_MS);
+  if (departed.some((p) => p.id === room.hostId)) {
+    room.hostId = null;
+    if (room.playback) room.playback = { ...room.playback, playing: false, updatedAt: now };
+  }
+  const host = room.participants.find((p) => p.id === room.hostId);
+  const guestsByName = new Map();
+  for (const participant of room.participants) {
+    if (participant.id === room.hostId) continue;
+    const nameKey = participant.name.trim().toLocaleLowerCase();
+    const current = guestsByName.get(nameKey);
+    if (!current || participant.id === preferredUserId || (current.id !== preferredUserId && participant.seenAt > current.seenAt)) {
+      guestsByName.set(nameKey, participant);
+    }
+  }
+  room.participants = [
+    ...(host ? [host] : []),
+    ...guestsByName.values(),
+  ].map((p) => ({
+    ...p,
+    isHost: p.id === room.hostId,
+  }));
+  return departed;
+}
+function removeParticipant(room, userId) {
+  const departed = room.participants.filter((p) => p.id === userId);
+  room.participants = room.participants.filter((p) => p.id !== userId);
+  if (departed.some((p) => p.id === room.hostId)) {
+    room.hostId = null;
+    if (room.playback) room.playback = { ...room.playback, playing: false, updatedAt: Date.now() };
+  }
+  room.participants = room.participants.map((p) => ({
+    ...p,
+    isHost: p.id === room.hostId,
+  }));
+  return departed;
+}
+async function announceDepartures(roomId, participants) {
+  for (const participant of participants) {
+    await saveMessage(roomId, {
+      id: `${Date.now()}-${randomBytes(3).toString("hex")}`,
+      kind: "system",
+      name: "SyncPlay",
+      text: participant.isHost
+        ? `Host ${participant.name} left the room. Playback stopped.`
+        : `${participant.name} left the room`,
+      at: Date.now(),
+    });
+  }
+}
+async function messagesAfter(roomId, after) {
+  const result = await redis(["LRANGE", `syncplay:messages:${roomId}`, 0, 99]);
+  const all =
+    result === null
+      ? [...(memory.get(roomId)?.messages || [])].reverse()
+      : (result || []).map(JSON.parse).reverse();
+  const position = after
+    ? all.findIndex((message) => message.id === after)
+    : -1;
+  const messages = position < 0 ? (after ? [] : all) : all.slice(position + 1);
+  return { messages, cursor: all.at(-1)?.id || after || "" };
+}
+function json(res, status, data) {
+  res.status(status).json(data);
+}
+export default async function handler(req, res) {
+  res.setHeader(
+    "Access-Control-Allow-Origin",
+    process.env.CLIENT_ORIGIN || "*",
+  );
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") return res.status(204).end();
+  try {
+    const route = req.query.route || [];
+    const parts = (Array.isArray(route) ? route : [route]).map(
+        decodeURIComponent,
+      ),
+      method = req.method;
+    if (parts[0] === 'youtube' && parts[1] === 'search' && method === 'GET') {
+      const apiKey = process.env.YOUTUBE_API_KEY;
+      if (!apiKey) return json(res, 503, { error: 'YouTube search is not configured. Add YOUTUBE_API_KEY to the server environment.' });
+      const query = clean(req.query.q, 100);
+      const relatedVideoId = String(req.query.relatedToVideoId || '');
+      if (!query && !/^[\w-]{11}$/.test(relatedVideoId)) return json(res, 400, { error: 'Enter a search query or choose a video for recommendations.' });
+      const pageToken = String(req.query.pageToken || '').slice(0, 300);
+      const cacheKey = relatedVideoId ? `syncplay:related:${relatedVideoId}:${pageToken || 'first'}` : '';
+      if (cacheKey) {
+        const localHit = relatedCache.get(cacheKey);
+        if (localHit && localHit.expiresAt > Date.now()) return json(res, 200, localHit.result);
+        if (localHit) relatedCache.delete(cacheKey);
+        const cached = await redis(['GET', cacheKey]);
+        if (cached) {
+          const result = JSON.parse(cached);
+          relatedCache.set(cacheKey, { result, expiresAt: Date.now() + 3600000 });
+          return json(res, 200, result);
+        }
+      }
+      const params = new URLSearchParams({ part: 'snippet', type: 'video', maxResults: '12', key: apiKey });
+      if (pageToken) params.set('pageToken', pageToken);
+      if (relatedVideoId) params.set('relatedToVideoId', relatedVideoId);
+      else { params.set('q', query); params.set('videoEmbeddable', 'true'); params.set('safeSearch', 'moderate'); }
+      const response = await fetch(`https://www.googleapis.com/youtube/v3/search?${params}`);
+      const payload = await response.json();
+      if (!response.ok) {
+        if (response.status === 403) {
+          const googleError = payload.error || {};
+          const reason = googleError.errors?.[0]?.reason || googleError.status || 'forbidden';
+          let nextStep = 'Check that this key belongs to the project where YouTube Data API v3 is enabled and that its API restrictions allow YouTube Data API v3.';
+          if (/quota|dailyLimit/i.test(reason)) nextStep = 'The YouTube Data API quota for this project has been exceeded. Check Quotas in Google Cloud Console.';
+          else if (/accessNotConfigured|serviceDisabled/i.test(reason)) nextStep = 'Enable YouTube Data API v3 in the Google Cloud project that owns this key.';
+          else if (/keyInvalid|ipRefererBlocked|refererBlocked/i.test(reason)) nextStep = 'Check that this is the correct API key. Server-side requests cannot use HTTP referrer restrictions.';
+          return json(res, 502, {
+            error: `YouTube API ${reason}: ${googleError.message || 'permission denied'}. ${nextStep}`,
+            code: reason,
+          });
+        }
+        return json(res, 502, { error: payload.error?.message || 'YouTube search failed.' });
+      }
+      const videos = (payload.items || []).filter(item => item.id?.videoId).map(item => ({
+        videoId: item.id.videoId,
+        title: item.snippet?.title || 'YouTube video',
+        channel: item.snippet?.channelTitle || 'YouTube creator',
+        thumbnail: item.snippet?.thumbnails?.medium?.url || item.snippet?.thumbnails?.default?.url || '',
+      }));
+      const result = { videos, nextPageToken: payload.nextPageToken || null };
+      if (cacheKey) {
+        relatedCache.set(cacheKey, { result, expiresAt: Date.now() + 3600000 });
+        await redis(['SET', cacheKey, JSON.stringify(result), 'EX', 3600]);
+      }
+      return json(res, 200, result);
+    }
+    if (parts[0] !== "rooms") return json(res, 404, { error: "Not found." });
+    if (parts[1] === "create" && method === "POST") {
+      const hostName = clean(req.body?.name, 24);
+      if (!hostName)
+        return json(res, 400, {
+          error: "A name is required to create a room.",
+        });
+      let roomId = id();
+      while (await readRoom(roomId)) roomId = id();
+      const userId = randomBytes(12).toString("hex"),
+        participant = {
+          id: userId,
+          name: hostName,
+          isHost: true,
+          seenAt: Date.now(),
+        };
+      const room = {
+        id: roomId,
+        hostId: userId,
+        participants: [participant],
+        playback: null,
+      };
+      await writeRoom(room);
+      return json(res, 201, { room, userId });
+    }
+    const roomId = String(parts[1] || "").toUpperCase();
+    if (parts[1] === "join" && method === "POST") {
+      const guestName = clean(req.body?.name, 24);
+      if (!guestName)
+        return json(res, 400, { error: "A name is required to join a room." });
+      const target = String(req.body?.roomId || "").toUpperCase();
+      if (!/^[A-Z0-9]{6}$/.test(target))
+        return json(res, 400, {
+          error: "Enter a valid six character room code.",
+        });
+      const room = await readRoom(target);
+      if (!room)
+        return json(res, 404, {
+          error: "Room not found. Ask the host to create a room first.",
+        });
+      const returningId = clean(req.body?.userId, 64);
+      const departed = pruneParticipants(room, returningId);
+      const returningUser = (returningId && room.participants.find((p) => p.id === returningId)) ||
+        room.participants.find((p) => p.id !== room.hostId && p.name.trim().toLocaleLowerCase() === guestName.toLocaleLowerCase());
+      if (returningUser) {
+        returningUser.name = guestName;
+        returningUser.seenAt = Date.now();
+        await writeRoom(room);
+        await announceDepartures(room.id, departed);
+        return json(res, 200, { room, userId: returningUser.id });
+      }
+      const userId = randomBytes(12).toString("hex");
+      room.participants.push({
+        id: userId,
+        name: guestName,
+        isHost: false,
+        seenAt: Date.now(),
+      });
+      await writeRoom(room);
+      await announceDepartures(room.id, departed);
+      return json(res, 200, { room, userId });
+    }
+    if (!/^[A-Z0-9]{6}$/.test(roomId))
+      return json(res, 400, { error: "Invalid room code." });
+    if (parts[2] === "messages" && method === "GET") {
+      const room = await readRoom(roomId);
+      if (!room) return json(res, 404, { error: "Room not found." });
+      const { messages, cursor } = await messagesAfter(
+        roomId,
+        String(req.query.after || ""),
+      );
+      return json(res, 200, { messages, cursor });
+    }
+    const room = await readRoom(roomId);
+    if (!room) return json(res, 404, { error: "Room not found." });
+    if (parts[2] === "leave" && method === "POST") {
+      const userId = String(req.query.userId || req.body?.userId || "");
+      const departed = removeParticipant(room, userId);
+      if (!departed.length)
+        return json(res, 403, { error: "You are not a member of this room." });
+      if (!room.participants.length) {
+        memory.delete(roomId);
+        await redis(["DEL", `syncplay:room:${roomId}`]);
+        await redis(["DEL", `syncplay:messages:${roomId}`]);
+        return json(res, 200, { ok: true, leftAt: Date.now() });
+      }
+      await writeRoom(room);
+      await announceDepartures(roomId, departed);
+      return json(res, 200, { ok: true, leftAt: Date.now(), room });
+    }
+    if (parts[2] === "state" && method === "GET") {
+      const userId = String(req.query.userId || ""),
+        p = room.participants.find((x) => x.id === userId);
+      if (p) {
+        p.seenAt = Date.now();
+        const departed = pruneParticipants(room, userId);
+        await writeRoom(room);
+        await announceDepartures(roomId, departed);
+      }
+      return json(res, 200, { room });
+    }
+    if (parts[2] === "chat" && method === "POST") {
+      const user = room.participants.find((p) => p.id === req.body?.userId);
+      if (!user)
+        return json(res, 403, { error: "Join this room before chatting." });
+      const text = clean(req.body?.text, 240);
+      if (!text) return json(res, 400, { error: "Message is empty." });
+      const message = {
+        id: `${Date.now()}-${randomBytes(3).toString("hex")}`,
+        userId: user.id,
+        name: user.name,
+        text,
+        at: Date.now(),
+      };
+      await saveMessage(roomId, message);
+      return json(res, 200, { ok: true, message });
+    }
+    if (parts[2] === "playback" && method === "POST") {
+      if (req.body?.userId !== room.hostId)
+        return json(res, 403, { error: "Only the host can control playback." });
+      const videoId = req.body?.videoId || null;
+      if (videoId && !/^[\w-]{11}$/.test(videoId))
+        return json(res, 400, { error: "Invalid YouTube video ID." });
+      room.playback = {
+        videoId,
+        title: clean(req.body?.title, 120) || "YouTube video",
+        time: Math.max(0, Math.min(86400, Number(req.body?.time) || 0)),
+        playing: Boolean(req.body?.playing),
+        updatedAt: Date.now(),
+      };
+      await writeRoom(room);
+      return json(res, 200, { ok: true });
+    }
+    return json(res, 404, { error: "Not found." });
+  } catch (error) {
+    return json(res, 500, { error: error.message || "Server error." });
+  }
+}

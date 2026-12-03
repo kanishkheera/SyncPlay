@@ -1,0 +1,708 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import Header from "./components/Header.jsx";
+import ChatPanel from "./components/ChatPanel.jsx";
+import ChatNotification from "./components/ChatNotification.jsx";
+import { RoomPanel } from "./components/RoomPanel.jsx";
+import VideoSearch from "./components/VideoSearch.jsx";
+import { request } from "./lib/api.js";
+
+function useRoom() {
+  const [room, setRoom] = useState(null);
+  const [name, setName] = useState(
+    () => localStorage.getItem("syncplay-name") || "",
+  );
+  const [messages, setMessages] = useState([]);
+  const [joinedAt, setJoinedAt] = useState(null);
+  const [online, setOnline] = useState(false);
+  const cursor = useRef("");
+  const roomRef = useRef(room);
+  roomRef.current = room;
+
+  const refresh = useCallback(async () => {
+    try {
+      if (!roomRef.current) {
+        setOnline(true);
+        return;
+      }
+      const activeRoom = roomRef.current;
+      const uid = localStorage.getItem(`syncplay-user-${activeRoom.id}`) || "";
+      const data = await request(`rooms/${activeRoom.id}/state?userId=${uid}`);
+      if (roomRef.current?.id !== activeRoom.id) return;
+      setOnline(true);
+      setRoom({ ...data.room, userId: uid });
+    } catch {
+      setOnline(false);
+    }
+  }, []);
+
+  const pollMessages = useCallback(async () => {
+    const activeRoom = roomRef.current;
+    if (!activeRoom) return;
+    try {
+      const data = await request(
+        `rooms/${activeRoom.id}/messages?after=${encodeURIComponent(cursor.current)}`,
+      );
+      if (roomRef.current?.id !== activeRoom.id) return;
+      if (data.messages?.length)
+        setMessages((current) => {
+          const known = new Set(current.map((message) => message.id));
+          return [
+            ...current,
+            ...data.messages.filter((message) => !known.has(message.id)),
+          ];
+        });
+      cursor.current = data.cursor;
+    } catch {
+      /* presence polling reports connection errors */
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    const timer = setInterval(refresh, 1800);
+    return () => clearInterval(timer);
+  }, [refresh]);
+  useEffect(() => {
+    pollMessages();
+    const timer = setInterval(pollMessages, 900);
+    return () => clearInterval(timer);
+  }, [pollMessages]);
+
+  const enter = async (kind, payload) => {
+    const requiredName = name.trim();
+    if (!requiredName)
+      throw new Error("Enter your name before creating or joining a room.");
+    const previousRoom = roomRef.current;
+    const requestedId = String(payload.roomId || "").toUpperCase();
+    if (kind === "join" && previousRoom?.id === requestedId)
+      return { room: previousRoom, userId: previousRoom.userId };
+    const body = { ...payload, name: requiredName };
+    if (kind === "join") {
+      const returningUserId = localStorage.getItem(
+        `syncplay-user-${requestedId}`,
+      );
+      if (returningUserId) body.userId = returningUserId;
+    }
+    const data = await request(`rooms/${kind}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (previousRoom && previousRoom.id !== data.room.id) {
+      try {
+        await request(`rooms/${previousRoom.id}/leave`, {
+          method: "POST",
+          body: JSON.stringify({
+            userId: localStorage.getItem(`syncplay-user-${previousRoom.id}`),
+          }),
+        });
+      } catch {
+        /* The previous room may have expired while switching. */
+      }
+      localStorage.removeItem(`syncplay-user-${previousRoom.id}`);
+    }
+    setRoom({ ...data.room, userId: data.userId });
+    setMessages([]);
+    cursor.current = "";
+    setJoinedAt(Date.now());
+    localStorage.setItem(`syncplay-user-${data.room.id}`, data.userId);
+    history.replaceState({}, "", `?room=${data.room.id}`);
+    return data;
+  };
+
+  const send = async (text) => {
+    const result = await request(`rooms/${room.id}/chat`, {
+      method: "POST",
+      body: JSON.stringify({
+        userId: localStorage.getItem(`syncplay-user-${room.id}`),
+        text,
+      }),
+    });
+    if (result.message)
+      setMessages((current) =>
+        current.some((message) => message.id === result.message.id)
+          ? current
+          : [...current, result.message],
+      );
+    return result;
+  };
+  const savePlayback = (patch) =>
+    request(`rooms/${room.id}/playback`, {
+      method: "POST",
+      body: JSON.stringify({
+        userId: localStorage.getItem(`syncplay-user-${room.id}`),
+        ...patch,
+      }),
+    });
+  const leave = async () => {
+    const activeRoom = roomRef.current;
+    if (!activeRoom) return;
+    await request(`rooms/${activeRoom.id}/leave`, {
+      method: "POST",
+      body: JSON.stringify({
+        userId: localStorage.getItem(`syncplay-user-${activeRoom.id}`),
+      }),
+    });
+    localStorage.removeItem(`syncplay-user-${activeRoom.id}`);
+    setRoom(null);
+    setMessages([]);
+    setJoinedAt(null);
+    cursor.current = "";
+    history.replaceState({}, "", location.pathname);
+  };
+  return {
+    room,
+    setRoom,
+    name,
+    setName,
+    messages,
+    joinedAt,
+    online,
+    enter,
+    send,
+    savePlayback,
+    leave,
+  };
+}
+
+export default function App() {
+  const {
+    room,
+    setRoom,
+    name,
+    setName,
+    messages,
+    joinedAt,
+    online,
+    enter,
+    send,
+    savePlayback,
+    leave,
+  } = useRoom();
+  const [joinOpen, setJoinOpen] = useState(false);
+  const [code, setCode] = useState("");
+  const [chat, setChat] = useState("");
+  const [chatSending, setChatSending] = useState(false);
+  const [messageNotice, setMessageNotice] = useState(null);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobilePanelTab, setMobilePanelTab] = useState("people");
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [toast, setToast] = useState("");
+  const [playerReady, setPlayerReady] = useState(false);
+  const playerRef = useRef(null);
+  const requestedVideoIdRef = useRef("");
+  const videoRemovedRef = useRef(false);
+  const playerMountRef = useRef(null);
+  const videoWrapRef = useRef(null);
+  const playerReadyRef = useRef(false);
+  const roomRef = useRef(room);
+  roomRef.current = room;
+  const isHost = !!room && !!room.userId && room.userId === room.hostId;
+  const isHostRef = useRef(isHost);
+  isHostRef.current = isHost;
+  const notify = (text) => {
+    setToast(text);
+    setTimeout(() => setToast(""), 2600);
+  };
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
+  const noticeRoomRef = useRef(null);
+  const seenMessageIdsRef = useRef(new Set());
+
+  useEffect(() => {
+    if (!room?.id) {
+      noticeRoomRef.current = null;
+      seenMessageIdsRef.current.clear();
+      setMessageNotice(null);
+      setUnreadCount(0);
+      return;
+    }
+    if (noticeRoomRef.current !== room.id) {
+      noticeRoomRef.current = room.id;
+      seenMessageIdsRef.current = new Set(
+        messages.map((message) => message.id),
+      );
+      return;
+    }
+    const incoming = messages.filter((message) => {
+      if (seenMessageIdsRef.current.has(message.id)) return false;
+      seenMessageIdsRef.current.add(message.id);
+      return (
+        message.userId !== room.userId &&
+        message.at >= (joinedAt || Date.now())
+      );
+    });
+    if (incoming.length) {
+      setMessageNotice(incoming[incoming.length - 1]);
+      if (!(mobileSidebarOpen && mobilePanelTab === "chat"))
+        setUnreadCount((count) => count + incoming.length);
+    }
+  }, [messages, room?.id, room?.userId, joinedAt, mobileSidebarOpen, mobilePanelTab]);
+
+  useEffect(() => {
+    if (!room?.id || !room?.userId) return;
+    let leaveQueued = false;
+    const leaveOnPageClose = () => {
+      if (leaveQueued) return;
+      leaveQueued = true;
+      const apiBase = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
+      const endpoint = `${apiBase}/rooms/${encodeURIComponent(room.id)}/leave?userId=${encodeURIComponent(room.userId)}`;
+      const body = new Blob([""], { type: "text/plain" });
+      const queued = navigator.sendBeacon?.(endpoint, body) || false;
+      if (!queued) {
+        fetch(endpoint, { method: "POST", body: "", keepalive: true }).catch(() => {});
+      }
+    };
+    window.addEventListener("pagehide", leaveOnPageClose);
+    return () => {
+      window.removeEventListener("pagehide", leaveOnPageClose);
+    };
+  }, [room?.id, room?.userId]);
+
+  const publishPlayback = useCallback(async (overrides) => {
+    const activeRoom = roomRef.current;
+    const player = playerRef.current;
+    if (
+      !activeRoom ||
+      activeRoom.userId !== activeRoom.hostId ||
+      videoRemovedRef.current ||
+      !playerReadyRef.current ||
+      !player
+    )
+      return;
+    const video = player.getVideoData?.() || {};
+    if (!video.video_id) return;
+    if (requestedVideoIdRef.current && video.video_id !== requestedVideoIdRef.current) return;
+    if (video.video_id === requestedVideoIdRef.current) requestedVideoIdRef.current = "";
+    const state = {
+      videoId: video.video_id,
+      title: video.title || "YouTube video",
+      time: player.getCurrentTime?.() || 0,
+      playing: player.getPlayerState?.() === window.YT.PlayerState.PLAYING,
+      ...overrides,
+    };
+    try {
+      await request(`rooms/${activeRoom.id}/playback`, {
+        method: "POST",
+        body: JSON.stringify({ userId: activeRoom.userId, ...state }),
+      });
+    } catch (error) {
+      notifyRef.current(error.message);
+    }
+  }, []);
+  const publishRef = useRef(publishPlayback);
+  publishRef.current = publishPlayback;
+
+  useEffect(() => {
+    let active = true;
+    const initPlayer = () => {
+      if (
+        !active ||
+        !window.YT?.Player ||
+        playerRef.current ||
+        !playerMountRef.current
+      )
+        return;
+      playerMountRef.current.replaceChildren();
+      const playerElement = document.createElement("div");
+      playerElement.id = `syncplay-youtube-${isHost ? "host" : "guest"}`;
+      playerMountRef.current.appendChild(playerElement);
+      playerRef.current = new window.YT.Player(playerElement, {
+        width: "100%",
+        height: "100%",
+        videoId: "",
+        playerVars: {
+          controls: isHost ? 1 : 0,
+          disablekb: isHost ? 0 : 1,
+          fs: 1,
+          playsinline: 1,
+          rel: 0,
+          iv_load_policy: 3,
+          origin: location.origin,
+        },
+        events: {
+          onReady: () => {
+            playerReadyRef.current = true;
+            setPlayerReady(true);
+          },
+          onStateChange: (event) => {
+            if (
+              isHostRef.current &&
+              [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.ENDED].includes(event.data)
+            )
+              publishRef.current();
+          },
+          onError: () =>
+            notifyRef.current(
+              "This video cannot be embedded. Try another YouTube video.",
+            ),
+        },
+      });
+    };
+    if (window.YT?.Player) initPlayer();
+    else {
+      const previous = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => {
+        previous?.();
+        initPlayer();
+      };
+      if (!document.querySelector("script[data-syncplay-youtube]")) {
+        const script = document.createElement("script");
+        script.src = "https://www.youtube.com/iframe_api";
+        script.dataset.syncplayYoutube = "true";
+        document.head.appendChild(script);
+      }
+    }
+    return () => {
+      active = false;
+      playerRef.current?.destroy?.();
+      playerRef.current = null;
+      playerMountRef.current?.replaceChildren();
+      playerReadyRef.current = false;
+      setPlayerReady(false);
+    };
+  }, [isHost]);
+
+  const state = room?.playback;
+  useEffect(() => {
+    const player = playerRef.current;
+    if (!playerReady || !player || !state) return;
+    if (!state.videoId) {
+      player.stopVideo();
+      return;
+    }
+    const currentVideo = player.getVideoData?.()?.video_id;
+    const elapsed = state.playing
+      ? Math.max(0, (Date.now() - state.updatedAt) / 1000)
+      : 0;
+    const targetTime = Math.max(0, state.time + elapsed);
+    if (currentVideo !== state.videoId) {
+      const command = state.playing ? "loadVideoById" : "cueVideoById";
+      player[command]({ videoId: state.videoId, startSeconds: targetTime });
+    } else {
+      const actualTime = player.getCurrentTime?.() || 0;
+      if (Math.abs(actualTime - targetTime) > 2.5)
+        player.seekTo(targetTime, true);
+      if (
+        state.playing &&
+        player.getPlayerState() !== window.YT.PlayerState.PLAYING
+      )
+        player.playVideo();
+      if (
+        !state.playing &&
+        player.getPlayerState() === window.YT.PlayerState.PLAYING
+      )
+        player.pauseVideo();
+    }
+  }, [playerReady, state?.videoId, state?.updatedAt]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const player = playerRef.current;
+      if (!playerReadyRef.current || !player) return;
+      if (isHostRef.current && player.getVideoData?.()?.video_id)
+        publishRef.current();
+    }, 1800);
+    return () => clearInterval(timer);
+  }, []);
+
+  const createRoom = async () => {
+    try {
+      const data = await enter("create", {});
+      setRoom({ ...data.room, userId: data.userId });
+      notify(`Room created: ${data.room.id}`);
+    } catch (error) {
+      notify(error.message);
+    }
+  };
+  const joinRoom = async (roomCode = code) => {
+    try {
+      const data = await enter("join", {
+        roomId: roomCode.trim().toUpperCase(),
+      });
+      setRoom({ ...data.room, userId: data.userId });
+      setJoinOpen(false);
+    } catch (error) {
+      notify(error.message);
+    }
+  };
+  useEffect(() => {
+    const requestedRoom = new URLSearchParams(location.search).get("room");
+    if (!requestedRoom) return;
+    setCode(requestedRoom);
+    if (name.trim()) joinRoom(requestedRoom);
+    else {
+      setJoinOpen(true);
+      notify("Enter your name before joining this room.");
+    }
+  }, []);
+
+  const playVideo = async (video) => {
+    const videoId = video.videoId;
+    if (!isHost || !playerReady)
+      return notify("Only the host can change the song.");
+    try {
+      videoRemovedRef.current = false;
+      requestedVideoIdRef.current = videoId;
+      playerRef.current.loadVideoById(videoId);
+      await savePlayback({
+        videoId,
+        title: video.title || "YouTube video",
+        time: 0,
+        playing: true,
+      });
+    } catch (error) {
+      notify(error.message);
+    }
+  };
+  const removeVideo = async () => {
+    if (!isHost || !room) return;
+    videoRemovedRef.current = true;
+    requestedVideoIdRef.current = "";
+    playerRef.current?.stopVideo?.();
+    setRoom((current) => current?.id === room.id
+      ? {
+          ...current,
+          playback: {
+            videoId: null,
+            title: "Nothing playing yet",
+            time: 0,
+            playing: false,
+            updatedAt: Date.now(),
+          },
+        }
+      : current);
+    try {
+      await savePlayback({ videoId: null, title: 'Nothing playing yet', time: 0, playing: false });
+    } catch (error) {
+      notify(error.message);
+    }
+  };
+  const chatSubmit = async (event) => {
+    event.preventDefault();
+    if (!room) return notify("Join a room to chat.");
+    if (!chat.trim() || chatSending) return;
+    setChatSending(true);
+    try {
+      await send(chat.trim());
+      setChat("");
+    } catch (error) {
+      notify(error.message);
+    } finally {
+      setChatSending(false);
+    }
+  };
+  const copyInvite = async () => {
+    if (!room) return notify("Create or join a room first.");
+    try {
+      await navigator.clipboard.writeText(
+        `${location.origin}/?room=${room.id}`,
+      );
+      notify("Invite link copied!");
+    } catch {
+      notify(`Room code: ${room.id}`);
+    }
+  };
+  const leaveRoom = async () => {
+    try {
+      await leave();
+      notify("You left the room.");
+    } catch (error) {
+      notify(error.message);
+    }
+  };
+  return (
+    <>
+      <Header online={online} name={name} />
+      <main className={room ? "room-main" : ""}>
+        <div className="heading-row">
+          <div>
+            <div className="eyebrow">Your shared listening space</div>
+            <h1>Good music. Better together.</h1>
+            <p>Listen along with your people, wherever the moment takes you.</p>
+          </div>
+          <div className="room-tools">
+            <button
+              className="btn"
+              onClick={createRoom}
+              disabled={!name.trim()}
+            >
+              ＋ Create room
+            </button>
+            <button
+              className="btn primary"
+              onClick={() => setJoinOpen((value) => !value)}
+            >
+              Join a room
+            </button>
+          </div>
+        </div>
+        <div className="name-row">
+          <input
+            className="name-input"
+            value={name}
+            maxLength="24"
+            required
+            aria-label="Your required display name"
+            onChange={(event) => {
+              setName(event.target.value);
+              localStorage.setItem("syncplay-name", event.target.value);
+            }}
+            placeholder="Your display name (required)"
+          />
+          <span className="subtle">
+            A name is required to create or join a room
+          </span>
+        </div>
+        {!room && joinOpen && (
+          <div className="join-panel home-join-panel">
+            <input
+              value={code}
+              onChange={(event) => setCode(event.target.value.toUpperCase())}
+              placeholder="Enter room code"
+              maxLength="12"
+              aria-label="Room code"
+            />
+            <button className="btn primary" onClick={() => joinRoom()} disabled={!name.trim()}>
+              Join room
+            </button>
+          </div>
+        )}
+        {room && <section className="layout">
+          <div className="card player-card">
+            {room && (
+              <div className="mobile-video-actions mobile-video-actions-row">
+                <button onClick={copyInvite}>Invite</button>
+                <button onClick={leaveRoom}>Leave</button>
+              </div>
+            )}
+            <div className="video-wrap" ref={videoWrapRef}>
+              <div className="yt-mount" ref={playerMountRef} />
+              {!state?.videoId && (
+                <div className="empty-player">
+                  <div className="play-orb">▶</div>
+                  <h2>Your next shared soundtrack starts here</h2>
+                  <p>
+                    Create a room, invite a friend, then add a YouTube video.
+                  </p>
+                </div>
+              )}
+            </div>
+            <VideoSearch
+              isHost={isHost && playerReady}
+              currentVideoId={state?.videoId}
+              onPlay={playVideo}
+            />
+            <div className="now-playing">
+              <div className="track-meta">
+                <div className="track-title">
+                  {state?.title || "Nothing playing yet"}
+                </div>
+                <div className="track-sub">
+                  {room
+                    ? !room.hostId
+                      ? "The host left · playback stopped"
+                      : `Connected to room ${room.id}${isHost ? " · You are the host" : " · Watching the host"}`
+                    : "Create or join a room to start"}
+                </div>
+              </div>
+              <div className="track-actions">
+                {isHost && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
+              <span className="playing-tag">
+                {room
+                  ? !room.hostId
+                    ? "Host left"
+                    : "Room connected"
+                  : "Not in a room"}
+              </span>
+              </div>
+            </div>
+            {room && (
+              <div className="mobile-room-bar">
+                <button
+                  onClick={() => {
+                    setMobilePanelTab("people");
+                    setMobileSidebarOpen(true);
+                  }}
+                  aria-pressed={mobilePanelTab === "people"}
+                >
+                  ☷ <span>Listeners · {room.participants?.length || 0}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setMobilePanelTab("chat");
+                    setMobileSidebarOpen(true);
+                    setUnreadCount(0);
+                  }}
+                  aria-pressed={mobilePanelTab === "chat"}
+                >
+                  ▤ <span>Chat</span>
+                  {unreadCount > 0 && <i>{unreadCount}</i>}
+                </button>
+              </div>
+            )}
+          </div>
+          {mobileSidebarOpen && (
+            <button
+              className={`mobile-side-backdrop${mobilePanelTab === "chat" ? " chat-backdrop" : ""}`}
+              onClick={() => setMobileSidebarOpen(false)}
+              aria-label="Close room panel"
+            />
+          )}
+          <aside className={`side${mobileSidebarOpen ? " mobile-open" : ""}${mobilePanelTab === "chat" ? " mobile-chat-open" : ""}`}>
+            <div className="mobile-side-heading">
+              <strong>
+                {mobilePanelTab === "people" ? "Listeners" : "Room chat"}
+              </strong>
+              <button
+                onClick={() => setMobileSidebarOpen(false)}
+                aria-label="Close room panel"
+              >
+                ×
+              </button>
+            </div>
+            <RoomPanel
+              room={room?.id}
+              hostLeft={!!room && !room.hostId}
+              people={room?.participants || []}
+              isHost={isHost}
+              onCopy={copyInvite}
+              onLeave={leaveRoom}
+              joinOpen={joinOpen}
+              setJoinOpen={setJoinOpen}
+              code={code}
+              setCode={setCode}
+              onJoin={() => joinRoom()}
+              canJoin={!!name.trim()}
+              mobileVisible={mobilePanelTab === "people"}
+            />
+            <ChatPanel
+              messages={messages}
+              value={chat}
+              setValue={setChat}
+              onSend={chatSubmit}
+              currentName={name.trim()}
+              currentUserId={room?.userId}
+              canSend={!!room}
+              sending={chatSending}
+              unreadCount={unreadCount}
+              mobileVisible={mobilePanelTab === "chat"}
+            />
+          </aside>
+        </section>}
+        <p className="hint">
+          Real-time rooms powered by shared storage · YouTube playback remains
+          subject to YouTube's embed and autoplay restrictions.
+        </p>
+      </main>
+      <ChatNotification
+        message={messageNotice}
+        onDismiss={() => setMessageNotice(null)}
+      />
+      {toast && (
+        <div className="toast" role="status">
+          {toast}
+        </div>
+      )}
+    </>
+  );
+}
