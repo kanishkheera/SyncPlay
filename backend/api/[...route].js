@@ -66,8 +66,7 @@ function pruneParticipants(room, preferredUserId = '') {
   const departed = room.participants.filter((p) => now - p.seenAt >= PRESENCE_TIMEOUT_MS);
   room.participants = room.participants.filter((p) => now - p.seenAt < PRESENCE_TIMEOUT_MS);
   if (departed.some((p) => p.id === room.hostId)) {
-    room.hostId = null;
-    if (room.playback) room.playback = { ...room.playback, playing: false, updatedAt: now };
+    promoteHost(room);
   }
   const host = room.participants.find((p) => p.id === room.hostId);
   const guestsByName = new Map();
@@ -88,17 +87,38 @@ function pruneParticipants(room, preferredUserId = '') {
   }));
   return departed;
 }
+function promoteHost(room) {
+  const nextHost = [...room.participants].sort(
+    (a, b) => a.seenAt - b.seenAt,
+  )[0];
+  room.hostId = nextHost?.id || null;
+  room.participants = room.participants.map((participant) => ({
+    ...participant,
+    isHost: participant.id === room.hostId,
+  }));
+  if (room.playback) {
+    const now = Date.now();
+    const elapsed = room.playback.playing
+      ? Math.max(0, (now - room.playback.updatedAt) / 1000)
+      : 0;
+    room.playback = {
+      ...room.playback,
+      time: Math.min(86400, room.playback.time + elapsed),
+      updatedAt: now,
+    };
+  }
+}
 function removeParticipant(room, userId) {
   const departed = room.participants.filter((p) => p.id === userId);
   room.participants = room.participants.filter((p) => p.id !== userId);
   if (departed.some((p) => p.id === room.hostId)) {
-    room.hostId = null;
-    if (room.playback) room.playback = { ...room.playback, playing: false, updatedAt: Date.now() };
+    promoteHost(room);
+  } else {
+    room.participants = room.participants.map((p) => ({
+      ...p,
+      isHost: p.id === room.hostId,
+    }));
   }
-  room.participants = room.participants.map((p) => ({
-    ...p,
-    isHost: p.id === room.hostId,
-  }));
   return departed;
 }
 async function announceDepartures(roomId, participants) {
@@ -161,6 +181,17 @@ export default async function handler(req, res) {
       : String(route).split("/");
     const parts = routeSegments.filter(Boolean).map(decodeURIComponent);
     const method = req.method;
+    if (
+      process.env.VERCEL &&
+      parts[0] === "rooms" &&
+      (!process.env.UPSTASH_REDIS_REST_URL ||
+        !process.env.UPSTASH_REDIS_REST_TOKEN)
+    ) {
+      return json(res, 503, {
+        error:
+          "Live room sync requires Upstash Redis. Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in the backend Vercel project's Production environment, then redeploy.",
+      });
+    }
     if (parts[0] === 'youtube' && parts[1] === 'search' && method === 'GET') {
       const apiKey = process.env.YOUTUBE_API_KEY;
       if (!apiKey) return json(res, 503, { error: 'YouTube search is not configured. Add YOUTUBE_API_KEY to the server environment.' });
