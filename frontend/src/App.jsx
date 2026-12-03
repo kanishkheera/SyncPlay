@@ -214,15 +214,14 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [toast, setToast] = useState("");
   const [playerReady, setPlayerReady] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const playerRef = useRef(null);
   const requestedVideoIdRef = useRef("");
   const syncedVideoIdRef = useRef("");
   const videoRemovedRef = useRef(false);
   const playerMountRef = useRef(null);
-  const videoWrapRef = useRef(null);
   const playerReadyRef = useRef(false);
   const playbackPublishInFlightRef = useRef(false);
+  const syncGuestPlaybackRef = useRef(null);
   const roomRef = useRef(room);
   roomRef.current = room;
   const isHost = !!room && !!room.userId && room.userId === room.hostId;
@@ -236,14 +235,6 @@ export default function App() {
   notifyRef.current = notify;
   const noticeRoomRef = useRef(null);
   const seenMessageIdsRef = useRef(new Set());
-
-  useEffect(() => {
-    const updateFullscreen = () =>
-      setIsFullscreen(document.fullscreenElement === videoWrapRef.current);
-    document.addEventListener("fullscreenchange", updateFullscreen);
-    return () =>
-      document.removeEventListener("fullscreenchange", updateFullscreen);
-  }, []);
 
   useEffect(() => {
     if (!room?.id) {
@@ -365,8 +356,8 @@ export default function App() {
         height: "100%",
         videoId: "",
         playerVars: {
-          controls: isHost ? 1 : 0,
-          disablekb: isHost ? 0 : 1,
+          controls: 1,
+          disablekb: 0,
           fs: 1,
           playsinline: 1,
           rel: 0,
@@ -382,12 +373,15 @@ export default function App() {
           onStateChange: (event) => {
             if (!active) return;
             if (
-              isHostRef.current &&
-              [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.ENDED].includes(event.data)
-            )
+              [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.ENDED].includes(event.data) &&
+              isHostRef.current
+            ) {
               publishRef.current({
                 playing: event.data === window.YT.PlayerState.PLAYING,
               });
+            } else if (!isHostRef.current) {
+              syncGuestPlaybackRef.current?.();
+            }
           },
           onError: () => {
             if (active)
@@ -458,7 +452,11 @@ export default function App() {
       }
       if (
         state.playing &&
-        [window.YT.PlayerState.PAUSED, window.YT.PlayerState.CUED].includes(playerState)
+        [
+          window.YT.PlayerState.PAUSED,
+          window.YT.PlayerState.CUED,
+          window.YT.PlayerState.ENDED,
+        ].includes(playerState)
       )
         player.playVideo();
       if (
@@ -467,9 +465,14 @@ export default function App() {
       )
         player.pauseVideo();
     };
+    syncGuestPlaybackRef.current = syncPlayback;
     syncPlayback();
     const timer = setInterval(syncPlayback, 1000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      if (syncGuestPlaybackRef.current === syncPlayback)
+        syncGuestPlaybackRef.current = null;
+    };
   }, [room?.id, isHost, playerReady, state?.videoId, state?.playing, state?.time, state?.updatedAt]);
 
   useEffect(() => {
@@ -579,17 +582,6 @@ export default function App() {
       notify(`Room code: ${room.id}`);
     }
   };
-  const toggleFullscreen = async () => {
-    const videoWrap = videoWrapRef.current;
-    if (!videoWrap) return;
-    try {
-      if (document.fullscreenElement === videoWrap)
-        await document.exitFullscreen();
-      else await videoWrap.requestFullscreen();
-    } catch {
-      notify("Fullscreen is not available in this browser.");
-    }
-  };
   const leaveRoom = async () => {
     try {
       await leave();
@@ -663,17 +655,8 @@ export default function App() {
                 <button onClick={leaveRoom}>Leave</button>
               </div>
             )}
-            <div className="video-wrap" ref={videoWrapRef}>
+            <div className="video-wrap">
               <div className="yt-mount" ref={playerMountRef} />
-              <button
-                className="video-fullscreen"
-                type="button"
-                onClick={toggleFullscreen}
-                aria-label={isFullscreen ? "Exit fullscreen video" : "View video fullscreen"}
-                title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
-              >
-                {isFullscreen ? "⤢" : "⛶"}
-              </button>
               {!state?.videoId && (
                 <div className="empty-player">
                   <div className="play-orb">▶</div>

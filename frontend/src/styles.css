@@ -56,3 +56,32 @@
   .mobile-side-backdrop.chat-backdrop{z-index:44;background:transparent}
 }
 .room-main .video-fullscreen{display:grid!important}
+@media(max-width:680px){
+  .room-main{height:calc(100dvh - 58px);min-height:0;padding:0;overscroll-behavior:none}
+  .room-main>.layout{height:100%;min-height:0}
+  .room-main .player-card{height:100%;min-height:0;padding:0 0 calc(54px + env(safe-area-inset-bottom));overflow:hidden}
+  .room-main .mobile-video-actions-row{flex:none;margin:8px 10px}
+  .room-main .video-wrap{flex:0 0 min(32dvh,240px);height:auto;min-height:120px;max-height:none;aspect-ratio:16/9}
+  .room-main .video-search{flex:1 1 0;min-height:0;max-height:none;overflow:hidden}
+  .room-main .recommendations{flex:1 1 0;min-height:0;max-height:none;overflow:auto}
+  .room-main .now-playing{flex:none}
+  .room-main .mobile-room-bar{position:fixed;z-index:30;right:0;bottom:0;left:0;min-height:54px;margin:0;padding:8px 12px calc(8px + env(safe-area-inset-bottom));}
+}
+@media(orientation:landscape) and (max-height:560px){
+  .topbar{height:48px}
+  .room-main{height:calc(100dvh - 48px);padding:6px;}
+  .room-main>.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(210px,32vw);gap:8px;}
+  .room-main .player-card{padding:7px;}
+  .room-main .video-wrap{flex:1 1 0;min-height:0;max-height:none;aspect-ratio:auto;}
+  .room-main .video-search{max-height:24dvh;margin:6px 0 0;padding:7px;}
+  .room-main .recommendations{max-height:14dvh;}
+  .room-main .video-results-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;}
+  .room-main .now-playing{padding:7px 3px;}
+  .room-main .mobile-room-bar{display:none;}
+  .room-main .side,.room-main .side.mobile-open{position:static;display:grid;width:auto;height:100%;min-height:0;padding:6px;grid-template-rows:minmax(0,38%) minmax(0,1fr);gap:7px;overflow:hidden;border:1px solid var(--line);border-radius:12px;box-shadow:none;transform:none;}
+  .room-main .side>.side-card,.room-main .side>.side-card:not(.mobile-panel-active){display:flex;min-height:0;max-height:none;}
+  .room-main .side>.room-panel{display:block;overflow:auto;}
+  .room-main .side>.chat-card{height:100%;min-height:0;}
+  .room-main .chat-messages{min-height:0;}
+  .room-main .mobile-side-heading,.room-main .mobile-side-backdrop{display:none;}
+}
