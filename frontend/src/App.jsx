@@ -214,8 +214,10 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [toast, setToast] = useState("");
   const [playerReady, setPlayerReady] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const playerRef = useRef(null);
   const requestedVideoIdRef = useRef("");
+  const syncedVideoIdRef = useRef("");
   const videoRemovedRef = useRef(false);
   const playerMountRef = useRef(null);
   const videoWrapRef = useRef(null);
@@ -234,6 +236,14 @@ export default function App() {
   notifyRef.current = notify;
   const noticeRoomRef = useRef(null);
   const seenMessageIdsRef = useRef(new Set());
+
+  useEffect(() => {
+    const updateFullscreen = () =>
+      setIsFullscreen(document.fullscreenElement === videoWrapRef.current);
+    document.addEventListener("fullscreenchange", updateFullscreen);
+    return () =>
+      document.removeEventListener("fullscreenchange", updateFullscreen);
+  }, []);
 
   useEffect(() => {
     if (!room?.id) {
@@ -301,11 +311,20 @@ export default function App() {
     if (!video.video_id) return;
     if (requestedVideoIdRef.current && video.video_id !== requestedVideoIdRef.current) return;
     if (video.video_id === requestedVideoIdRef.current) requestedVideoIdRef.current = "";
+    const playerState = player.getPlayerState?.();
+    const playing =
+      overrides?.playing ??
+      (playerState === window.YT.PlayerState.PLAYING
+        ? true
+        : playerState === window.YT.PlayerState.PAUSED ||
+            playerState === window.YT.PlayerState.ENDED
+          ? false
+          : activeRoom.playback?.playing ?? false);
     const state = {
       videoId: video.video_id,
       title: video.title || "YouTube video",
       time: player.getCurrentTime?.() || 0,
-      playing: player.getPlayerState?.() === window.YT.PlayerState.PLAYING,
+      playing,
       ...overrides,
     };
     playbackPublishInFlightRef.current = true;
@@ -397,6 +416,7 @@ export default function App() {
       active = false;
       playerRef.current?.destroy?.();
       playerRef.current = null;
+      syncedVideoIdRef.current = "";
       playerMountRef.current?.replaceChildren();
       playerReadyRef.current = false;
       setPlayerReady(false);
@@ -406,35 +426,51 @@ export default function App() {
   const state = room?.playback;
   useEffect(() => {
     const player = playerRef.current;
-    if (!playerReady || !player || !state) return;
-    if (!state.videoId) {
-      player.stopVideo();
-      return;
-    }
-    const currentVideo = player.getVideoData?.()?.video_id;
-    const elapsed = state.playing
-      ? Math.max(0, (Date.now() - state.updatedAt) / 1000)
-      : 0;
-    const targetTime = Math.max(0, state.time + elapsed);
-    if (currentVideo !== state.videoId) {
-      const command = state.playing ? "loadVideoById" : "cueVideoById";
-      player[command]({ videoId: state.videoId, startSeconds: targetTime });
-    } else {
-      const actualTime = player.getCurrentTime?.() || 0;
-      if (Math.abs(actualTime - targetTime) > 2.5)
-        player.seekTo(targetTime, true);
+    if (!playerReady || !player || !room?.id || isHost || !state) return;
+    const syncPlayback = () => {
+      if (!state.videoId) {
+        if (syncedVideoIdRef.current) {
+          player.stopVideo();
+          syncedVideoIdRef.current = "";
+        }
+        return;
+      }
+      const currentVideo = player.getVideoData?.()?.video_id;
+      const elapsed = state.playing
+        ? Math.max(0, (Date.now() - state.updatedAt) / 1000)
+        : 0;
+      const targetTime = Math.max(0, state.time + elapsed);
+      if (currentVideo !== state.videoId) {
+        if (syncedVideoIdRef.current !== state.videoId) {
+          syncedVideoIdRef.current = state.videoId;
+          const command = state.playing ? "loadVideoById" : "cueVideoById";
+          player[command]({ videoId: state.videoId, startSeconds: targetTime });
+        }
+        return;
+      }
+      const playerState = player.getPlayerState?.();
+      if (
+        [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.CUED].includes(playerState)
+      ) {
+        const actualTime = player.getCurrentTime?.() || 0;
+        if (Math.abs(actualTime - targetTime) > 3)
+          player.seekTo(targetTime, true);
+      }
       if (
         state.playing &&
-        player.getPlayerState() !== window.YT.PlayerState.PLAYING
+        [window.YT.PlayerState.PAUSED, window.YT.PlayerState.CUED].includes(playerState)
       )
         player.playVideo();
       if (
         !state.playing &&
-        player.getPlayerState() === window.YT.PlayerState.PLAYING
+        [window.YT.PlayerState.PLAYING, window.YT.PlayerState.BUFFERING].includes(playerState)
       )
         player.pauseVideo();
-    }
-  }, [playerReady, state?.videoId, state?.updatedAt]);
+    };
+    syncPlayback();
+    const timer = setInterval(syncPlayback, 1000);
+    return () => clearInterval(timer);
+  }, [room?.id, isHost, playerReady, state?.videoId, state?.playing, state?.time, state?.updatedAt]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -543,6 +579,17 @@ export default function App() {
       notify(`Room code: ${room.id}`);
     }
   };
+  const toggleFullscreen = async () => {
+    const videoWrap = videoWrapRef.current;
+    if (!videoWrap) return;
+    try {
+      if (document.fullscreenElement === videoWrap)
+        await document.exitFullscreen();
+      else await videoWrap.requestFullscreen();
+    } catch {
+      notify("Fullscreen is not available in this browser.");
+    }
+  };
   const leaveRoom = async () => {
     try {
       await leave();
@@ -618,6 +665,15 @@ export default function App() {
             )}
             <div className="video-wrap" ref={videoWrapRef}>
               <div className="yt-mount" ref={playerMountRef} />
+              <button
+                className="video-fullscreen"
+                type="button"
+                onClick={toggleFullscreen}
+                aria-label={isFullscreen ? "Exit fullscreen video" : "View video fullscreen"}
+                title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+              >
+                {isFullscreen ? "⤢" : "⛶"}
+              </button>
               {!state?.videoId && (
                 <div className="empty-player">
                   <div className="play-orb">▶</div>
