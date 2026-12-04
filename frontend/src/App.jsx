@@ -396,7 +396,7 @@ export default function App() {
         return;
       playerMountRef.current.replaceChildren();
       const playerElement = document.createElement("div");
-      playerElement.id = `syncplay-youtube-${canControl ? "controller" : "guest"}`;
+      playerElement.id = "syncplay-youtube-player";
       playerMountRef.current.appendChild(playerElement);
       playerRef.current = new window.YT.Player(playerElement, {
         width: "100%",
@@ -464,7 +464,7 @@ export default function App() {
       playerReadyRef.current = false;
       setPlayerReady(false);
     };
-  }, [room?.id, canControl]);
+  }, [room?.id]);
 
   const state = room?.playback;
   useEffect(() => {
