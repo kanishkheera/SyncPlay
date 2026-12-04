@@ -419,6 +419,20 @@ export default function App() {
           },
           onStateChange: (event) => {
             if (!active) return;
+            const currentVideoId = playerRef.current?.getVideoData?.()?.video_id;
+            if (
+              canControlRef.current &&
+              requestedVideoIdRef.current &&
+              currentVideoId !== requestedVideoIdRef.current &&
+              event.data === window.YT.PlayerState.PLAYING
+            )
+              requestedVideoIdRef.current = "";
+            if (
+              !canControlRef.current &&
+              currentVideoId &&
+              currentVideoId !== roomRef.current?.playback?.videoId
+            )
+              syncedVideoIdRef.current = "";
             if (
               [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.ENDED].includes(event.data) &&
               canControlRef.current &&
