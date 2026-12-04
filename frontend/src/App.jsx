@@ -403,8 +403,8 @@ export default function App() {
         height: "100%",
         videoId: "",
         playerVars: {
-          controls: canControl ? 1 : 0,
-          disablekb: canControl ? 0 : 1,
+          controls: 1,
+          disablekb: 0,
           fs: 1,
           playsinline: 1,
           rel: 0,
@@ -469,7 +469,7 @@ export default function App() {
   const state = room?.playback;
   useEffect(() => {
     const player = playerRef.current;
-      if (!playerReady || !player || !room?.id || !state || state.updatedBy === room.userId || (!state.updatedBy && isHost)) return;
+      if (!playerReady || !player || !room?.id || !state || (canControl && state.updatedBy === room.userId) || (!state.updatedBy && isHost && canControl)) return;
     const syncPlayback = () => {
       if (!state.videoId) {
         if (syncedVideoIdRef.current) {
@@ -530,7 +530,7 @@ export default function App() {
       if (syncGuestPlaybackRef.current === syncPlayback)
         syncGuestPlaybackRef.current = null;
     };
-  }, [room?.id, room?.userId, isHost, playerReady, state?.videoId, state?.playing, state?.time, state?.updatedAt, state?.updatedBy]);
+  }, [room?.id, room?.userId, isHost, canControl, playerReady, state?.videoId, state?.playing, state?.time, state?.updatedAt, state?.updatedBy]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -744,7 +744,7 @@ export default function App() {
               </div>
             )}
             <div className="video-wrap">
-              <div className={`yt-mount${canControl ? "" : " view-only"}`} ref={playerMountRef} />
+              <div className="yt-mount" ref={playerMountRef} />
               {!state?.videoId && (
                 <div className="empty-player">
                   <div className="play-orb">▶</div>
