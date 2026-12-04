@@ -252,6 +252,29 @@ export default function App() {
   };
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
+  const membershipSnapshotRef = useRef(null);
+  useEffect(() => {
+    if (!room?.id) {
+      membershipSnapshotRef.current = null;
+      return;
+    }
+    const members = new Map(
+      (room.participants || []).map((participant) => [participant.id, participant.name]),
+    );
+    const previous = membershipSnapshotRef.current;
+    membershipSnapshotRef.current = { roomId: room.id, members };
+    if (!previous || previous.roomId !== room.id) return;
+
+    const joined = [...members]
+      .filter(([id]) => id !== room.userId && !previous.members.has(id))
+      .map(([, memberName]) => `${memberName} joined the room`);
+    const left = [...previous.members]
+      .filter(([id]) => id !== room.userId && !members.has(id))
+      .map(([, memberName]) => `${memberName} left the room`);
+    const changes = [...joined, ...left];
+    if (changes.length)
+      notifyRef.current(changes.join(" · "));
+  }, [room?.id, room?.participants, room?.userId]);
   const markSyncCommand = (playing) => {
     syncCommandExpectedPlayingRef.current = playing;
     syncCommandUntilRef.current = Date.now() + 2000;

@@ -146,3 +146,4 @@
 @media(max-width:680px){.room-main .player-sharing-actions,.room-main .player-sharing-actions:not(.has-stop-sharing){display:flex;flex:none;justify-content:space-between;gap:8px;padding:8px 12px 6px}.room-main .player-sharing-actions .mobile-room-action{display:block;padding:8px 12px;border:1px solid var(--line);border-radius:9px;background:#191724;color:#e9defe;font-size:11px}.room-main .now-playing{display:none!important}}
 @media(orientation:landscape) and (max-height:600px),(orientation:landscape) and (min-width:681px){.room-main .player-sharing-actions{display:none!important}}
 .landscape-feature-tabs .stop-sharing{border:1px solid #ff777744!important;background:#ff777711!important;color:#ffb1b1!important}
+@media(max-width:680px){.toast{z-index:60;bottom:calc(68px + env(safe-area-inset-bottom));left:12px;width:calc(100vw - 24px);max-width:420px;transform:none;text-align:center}}
