@@ -690,7 +690,6 @@ export default function App() {
     try {
       if (isHost && state?.videoId && !(await removeVideo())) return;
       await leave();
-      notify("You left the room.");
     } catch (error) {
       notify(error.message);
     }
@@ -754,9 +753,11 @@ export default function App() {
         )}
         {room && <section className="layout">
           <div className="card player-card">
-            {(canControl || isHost) && state?.videoId && (
-              <div className="player-sharing-actions">
-                <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>
+            {room && (
+              <div className={`player-sharing-actions${(canControl || isHost) && state?.videoId ? " has-stop-sharing" : ""}`}>
+                <button className="mobile-room-action invite" onClick={copyInvite}>Invite</button>
+                {(canControl || isHost) && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
+                <button className="mobile-room-action leave" onClick={leaveRoom}>Leave</button>
               </div>
             )}
             <div className="video-wrap">
@@ -845,6 +846,7 @@ export default function App() {
               <button type="button" aria-label={unreadCount ? `Room chat, ${unreadCount} unread messages` : "Room chat"} aria-pressed={mobilePanelTab === "chat"} onClick={() => { setMobilePanelTab("chat"); setUnreadCount(0); }}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg>{unreadCount > 0 && <i className="landscape-unread-badge">{unreadCount > 99 ? "99+" : unreadCount}</i>}</button>
               <button type="button" className="landscape-room-code" onClick={copyRoomCode} aria-label="Copy room code">{room?.id}</button>
               <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
+              {(canControl || isHost) && state?.videoId && <button type="button" className="landscape-room-action stop-sharing" onClick={removeVideo} aria-label="Stop sharing">Stop</button>}
               <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>Leave</button>
             </div>
             <div className="mobile-side-heading">

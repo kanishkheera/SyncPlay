@@ -8,7 +8,7 @@ function formatTime(value) {
 }
 
 export default function ChatNotification({ message, onDismiss }) {
-  if (!message) return null;
+  if (!message || message.kind === "system") return null;
   return (
     <aside className="chat-notification" aria-label="New room message">
       <div className="notice-heading">
