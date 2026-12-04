@@ -605,6 +605,15 @@ export default function App() {
       notify(`Room code: ${room.id}`);
     }
   };
+  const copyRoomCode = async () => {
+    if (!room) return;
+    try {
+      await navigator.clipboard.writeText(room.id);
+      notify("Room code copied!");
+    } catch {
+      notify(`Room code: ${room.id}`);
+    }
+  };
   const leaveRoom = async () => {
     try {
       await leave();
@@ -724,7 +733,7 @@ export default function App() {
             </div>
             {room && (
               <div className="mobile-room-bar">
-                <span className="mobile-room-code">Room <b>{room.id}</b></span>
+                <button className="mobile-room-code" onClick={copyRoomCode}>Room <b>{room.id}</b></button>
                 <button
                   onClick={() => {
                     setMobilePanelTab("people");
@@ -760,7 +769,7 @@ export default function App() {
               <button type="button" aria-label="Search videos" aria-pressed={mobilePanelTab === "search"} onClick={() => setMobilePanelTab("search")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg></button>
               <button type="button" aria-label="Listeners" aria-pressed={mobilePanelTab === "people"} onClick={() => setMobilePanelTab("people")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19v-1.4a5.5 5.5 0 0 1 11 0V19M16 5.5a3.1 3.1 0 0 1 0 6M17 14a4.5 4.5 0 0 1 3.5 4.4V19"/></svg></button>
               <button type="button" aria-label="Room chat" aria-pressed={mobilePanelTab === "chat"} onClick={() => setMobilePanelTab("chat")}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg></button>
-              <b className="landscape-room-code">{room?.id}</b>
+              <button type="button" className="landscape-room-code" onClick={copyRoomCode} aria-label="Copy room code">{room?.id}</button>
               <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
               <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>Leave</button>
             </div>

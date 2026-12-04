@@ -69,7 +69,7 @@
   .room-main .mobile-room-bar{position:fixed;z-index:30;right:0;bottom:0;left:0;min-height:54px;margin:0;padding:8px 12px calc(8px + env(safe-area-inset-bottom));}
   .mobile-room-code{display:flex;align-items:center;gap:4px;padding:7px 9px;border:1px solid #9565f544;border-radius:9px;background:#9565f514;color:#bca2ef;font-size:9px;white-space:nowrap}.mobile-room-code b{color:#e7dcff;letter-spacing:.7px}
 }
-@media(orientation:landscape) and (max-height:600px){
+@media(orientation:landscape) and (max-height:600px), (orientation:landscape) and (min-width:681px) and (max-width:1600px){
   .topbar{height:36px;min-height:36px;padding:0 12px}
   .brand{gap:7px;font-size:15px;letter-spacing:-.3px}.logo{width:26px;height:26px;border-radius:8px}
   .top-right{gap:7px}.status{padding:5px 8px;font-size:9px}.avatar{width:26px;height:26px;font-size:9px}
@@ -84,9 +84,9 @@
   .room-main .landscape-search-panel.mobile-panel-active{display:flex}
   .room-main .landscape-search-panel .video-search{display:flex;height:100%;flex-direction:column;min-height:0;max-height:none;margin:0;padding:7px;overflow:hidden}
   .room-main .recommendations{display:flex;flex:1;flex-direction:column;min-height:0;max-height:none;overflow:hidden;margin-top:6px}
-  .room-main .video-results-grid{grid-template-columns:1fr;min-height:0;overflow-y:auto;gap:5px}
-  .room-main .video-result{display:flex;align-items:center;gap:7px;padding:4px}
-  .room-main .video-result .thumbnail-wrap{width:36%;height:auto;aspect-ratio:16/9;flex:none}
+  .room-main .video-results-grid{display:grid;grid-template-columns:1fr;flex:1;min-height:0;align-content:start;overflow-y:auto;gap:5px}
+  .room-main .video-result{display:flex;align-items:center;gap:8px;min-height:76px;padding:5px}
+  .room-main .video-result .thumbnail-wrap{width:112px;min-width:0;height:63px;min-height:63px;aspect-ratio:auto;flex:0 0 112px}
   .room-main .video-result .result-copy{padding:4px}
   .room-main .video-result .result-copy b{font-size:10px}
   .room-main .video-result .result-copy small{font-size:9px}
@@ -100,7 +100,7 @@
   .room-main .landscape-feature-tabs button[aria-label="Listeners"]::after{content:"People"}
   .room-main .landscape-feature-tabs button[aria-label="Room chat"]::after{content:"Chat"}
   .room-main .landscape-feature-tabs button[aria-pressed="true"]{background:#302343;color:#e6d8ff}
-  .room-main .landscape-feature-tabs .landscape-room-code{padding:5px 0;border-top:1px solid var(--line);color:#d9c8ff;font-size:7px;letter-spacing:.4px;text-align:center;overflow-wrap:anywhere}
+  .room-main .landscape-feature-tabs .landscape-room-code{padding:5px 0;border-top:1px solid var(--line);background:transparent;color:#d9c8ff;font-size:7px;letter-spacing:.4px;text-align:center;overflow-wrap:anywhere}
   .room-main .landscape-feature-tabs .landscape-room-action{min-width:0;width:100%;padding:5px 1px;border-radius:6px;background:#29213b;color:#d6c1ff;font-size:8px;white-space:nowrap}
   .room-main .landscape-feature-tabs .landscape-room-action.leave{background:#311c25;color:#ffb1b1}
   .room-main .side>.side-card{grid-column:2;grid-row:1;min-width:0;min-height:0;max-height:none;padding:8px;overflow:auto;border:1px solid var(--line);border-radius:10px;background:#11111a}
@@ -109,6 +109,18 @@
   .room-main .side>.chat-card.mobile-panel-active{display:flex;height:100%;min-height:0;flex-direction:column}
   .room-main .chat-messages{min-height:0;max-height:none;overscroll-behavior:contain}
   .room-main .room-panel .room-invite-details{display:none}
+}
+
+@media(orientation:landscape) and (min-width:900px) and (max-width:1600px){
+  .topbar{height:56px;min-height:56px;padding:0 24px}
+  .brand{font-size:19px}.logo{width:32px;height:32px;border-radius:10px}
+  .top-right{gap:10px}.status{padding:7px 10px;font-size:11px}.avatar{width:31px;height:31px;font-size:11px}
+  .room-main{height:calc(100dvh - 56px);padding:10px}
+  .room-main>.layout{gap:10px}
+  .room-main .landscape-feature-tabs{padding:8px 4px;gap:10px}
+  .room-main .landscape-feature-tabs button{padding:8px 2px}
+  .room-main .landscape-feature-tabs button svg{width:19px;height:19px}
+  .room-main .landscape-feature-tabs .landscape-room-action{font-size:9px}
 }
 
 .landscape-feature-tabs{display:none}
