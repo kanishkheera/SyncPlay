@@ -612,7 +612,7 @@ export default function App() {
     }
   };
   const removeVideo = async () => {
-    if (!canControl || !room) return;
+    if (!(canControl || isHost) || !room) return false;
     videoRemovedRef.current = true;
     requestedVideoIdRef.current = "";
     playerRef.current?.stopVideo?.();
@@ -630,8 +630,10 @@ export default function App() {
       : current);
     try {
       await savePlayback({ videoId: null, title: 'Nothing playing yet', time: 0, playing: false });
+      return true;
     } catch (error) {
       notify(error.message);
+      return false;
     }
   };
   const chatSubmit = async (event) => {
@@ -685,6 +687,7 @@ export default function App() {
   };
   const leaveRoom = async () => {
     try {
+      if (isHost && state?.videoId && !(await removeVideo())) return;
       await leave();
       notify("You left the room.");
     } catch (error) {
@@ -754,6 +757,7 @@ export default function App() {
               <div className="mobile-video-actions mobile-video-actions-row">
                 <button onClick={copyInvite}>Invite</button>
                 <button className="mobile-room-code" onClick={copyRoomCode}>Room <b>{room.id}</b></button>
+                {(canControl || isHost) && state?.videoId && <button className="mobile-stop-sharing" onClick={removeVideo}>Stop sharing</button>}
                 <button onClick={leaveRoom}>Leave</button>
               </div>
             )}
@@ -794,7 +798,7 @@ export default function App() {
                 </div>
               </div>
               <div className="track-actions">
-                {canControl && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
+                {(canControl || isHost) && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
               <span className="playing-tag">
                 {room
                   ? !room.hostId
@@ -844,6 +848,7 @@ export default function App() {
               <button type="button" aria-label={unreadCount ? `Room chat, ${unreadCount} unread messages` : "Room chat"} aria-pressed={mobilePanelTab === "chat"} onClick={() => { setMobilePanelTab("chat"); setUnreadCount(0); }}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg>{unreadCount > 0 && <i className="landscape-unread-badge">{unreadCount > 99 ? "99+" : unreadCount}</i>}</button>
               <button type="button" className="landscape-room-code" onClick={copyRoomCode} aria-label="Copy room code">{room?.id}</button>
               <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
+              {(canControl || isHost) && state?.videoId && <button type="button" className="landscape-room-action stop-sharing" onClick={removeVideo}>Stop</button>}
               <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>Leave</button>
             </div>
             <div className="mobile-side-heading">

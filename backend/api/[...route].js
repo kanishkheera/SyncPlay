@@ -480,6 +480,19 @@ export default async function handler(req, res) {
     if (!room) return json(res, 404, { error: "Room not found." });
     if (parts[2] === "leave" && method === "POST") {
       const userId = String(req.query.userId || req.body?.userId || "");
+      if (!room.participants.some((participant) => participant.id === userId))
+        return json(res, 403, { error: "You are not a member of this room." });
+      if (userId === room.hostId && room.playback) {
+        room.playback = {
+          ...room.playback,
+          videoId: null,
+          title: "Nothing playing yet",
+          time: 0,
+          playing: false,
+          updatedBy: userId,
+          updatedAt: Date.now(),
+        };
+      }
       const departed = removeParticipant(room, userId);
       if (!departed.length)
         return json(res, 403, { error: "You are not a member of this room." });
@@ -562,10 +575,11 @@ export default async function handler(req, res) {
     if (parts[2] === "playback" && method === "POST") {
       const userId = String(req.body?.userId || "");
       const activeControllerId = room.playbackControllers?.[0] || "";
-      const canControl = activeControllerId
+      const stoppingVideo = !req.body?.videoId && userId === room.hostId;
+      const canControl = stoppingVideo || (activeControllerId
         ? userId === activeControllerId &&
           room.participants.some((participant) => participant.id === userId)
-        : userId === room.hostId;
+        : userId === room.hostId);
       if (!canControl)
         return json(res, 403, { error: "The host has not granted you playback access." });
       const videoId = req.body?.videoId || null;

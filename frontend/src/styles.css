@@ -139,3 +139,5 @@
 .video-results-grid{scrollbar-width:thin;scrollbar-color:#9565f5 #171522}.video-results-grid::-webkit-scrollbar{width:8px;height:8px}.video-results-grid::-webkit-scrollbar-track{border-radius:8px;background:#171522}.video-results-grid::-webkit-scrollbar-thumb{border:2px solid #171522;border-radius:8px;background:linear-gradient(180deg,#a678ff,#7950d9)}.video-results-grid::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,#c29fff,#9565f5)}
 
 .video-results-grid{grid-auto-rows:max-content;align-content:start}.video-results-grid>.video-result{height:auto;min-height:0}.video-results-grid>.video-result>.thumbnail-wrap{flex:none}
+.mobile-stop-sharing{border:1px solid #ff777744!important;background:#ff777711!important;color:#ffb1b1!important}.landscape-feature-tabs .stop-sharing{border:1px solid #ff777744!important;background:#ff777711!important;color:#ffb1b1!important}
+.room-main .mobile-video-actions-row .mobile-stop-sharing{flex:0 0 auto;padding:7px 8px;border-color:#ff777744;background:#ff777711;color:#ffb1b1;font-size:10px}
