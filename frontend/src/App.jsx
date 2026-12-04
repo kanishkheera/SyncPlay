@@ -221,7 +221,7 @@ export default function App() {
   const [chatSending, setChatSending] = useState(false);
   const [messageNotice, setMessageNotice] = useState(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [mobilePanelTab, setMobilePanelTab] = useState("people");
+  const [mobilePanelTab, setMobilePanelTab] = useState("search");
   const [unreadCount, setUnreadCount] = useState(0);
   const [toast, setToast] = useState("");
   const [playerReady, setPlayerReady] = useState(false);
@@ -694,11 +694,14 @@ export default function App() {
                 </div>
               )}
             </div>
-            <VideoSearch
-              isHost={isHost && playerReady}
-              currentVideoId={state?.videoId}
-              onPlay={playVideo}
-            />
+            <div className={`landscape-search-panel${mobilePanelTab === "search" ? " mobile-panel-active" : ""}`}>
+              <VideoSearch
+                isHost={isHost && playerReady}
+                currentVideoId={state?.videoId}
+                currentVideoTitle={state?.title}
+                onPlay={playVideo}
+              />
+            </div>
             <div className="now-playing">
               <div className="track-meta">
                 <div className="track-title">
@@ -756,6 +759,14 @@ export default function App() {
             />
           )}
           <aside className={`side${mobileSidebarOpen ? " mobile-open" : ""}${mobilePanelTab === "chat" ? " mobile-chat-open" : ""}`}>
+            <div className="landscape-feature-tabs" aria-label="Room features">
+              <button type="button" aria-label="Search videos" aria-pressed={mobilePanelTab === "search"} onClick={() => setMobilePanelTab("search")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg></button>
+              <button type="button" aria-label="Listeners" aria-pressed={mobilePanelTab === "people"} onClick={() => setMobilePanelTab("people")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19v-1.4a5.5 5.5 0 0 1 11 0V19M16 5.5a3.1 3.1 0 0 1 0 6M17 14a4.5 4.5 0 0 1 3.5 4.4V19"/></svg></button>
+              <button type="button" aria-label="Room chat" aria-pressed={mobilePanelTab === "chat"} onClick={() => setMobilePanelTab("chat")}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg></button>
+              <b className="landscape-room-code">{room?.id}</b>
+              <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
+              <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>Leave</button>
+            </div>
             <div className="mobile-side-heading">
               <strong>
                 {mobilePanelTab === "people" ? "Listeners" : "Room chat"}

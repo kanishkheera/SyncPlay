@@ -289,7 +289,8 @@ export default async function handler(req, res) {
       if (!apiKey) return json(res, 503, { error: 'YouTube search is not configured. Add YOUTUBE_API_KEY to the server environment.' });
       const query = clean(req.query.q, 100);
       const relatedVideoId = String(req.query.relatedToVideoId || '');
-      if (!query && !/^[\w-]{11}$/.test(relatedVideoId)) return json(res, 400, { error: 'Enter a search query or choose a video for recommendations.' });
+      if (!query) return json(res, 400, { error: 'Enter a search query or choose a video for recommendations.' });
+      if (relatedVideoId && !/^[\w-]{11}$/.test(relatedVideoId)) return json(res, 400, { error: 'Invalid video ID for recommendations.' });
       const pageToken = String(req.query.pageToken || '').slice(0, 300);
       const cacheKey = relatedVideoId
         ? `syncplay:related:${relatedVideoId}:${pageToken || 'first'}`
@@ -307,8 +308,9 @@ export default async function handler(req, res) {
       }
       const params = new URLSearchParams({ part: 'snippet', type: 'video', maxResults: '12', key: apiKey });
       if (pageToken) params.set('pageToken', pageToken);
-      if (relatedVideoId) params.set('relatedToVideoId', relatedVideoId);
-      else { params.set('q', query); params.set('videoEmbeddable', 'true'); params.set('safeSearch', 'moderate'); }
+      params.set('q', query);
+      params.set('videoEmbeddable', 'true');
+      params.set('safeSearch', 'moderate');
       const response = await fetch(`https://www.googleapis.com/youtube/v3/search?${params}`);
       const payload = await response.json();
       if (!response.ok) {

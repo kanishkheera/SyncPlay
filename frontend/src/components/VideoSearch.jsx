@@ -11,14 +11,14 @@ const writeStorage = (key, value) => {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Storage unavailable or full. */ }
 };
 
-export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
+export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle, onPlay }) {
   const [query, setQuery] = useState("");
   const [videos, setVideos] = useState([]);
   const [nextPageToken, setNextPageToken] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [heading, setHeading] = useState("Recommended for you");
-  const [searchHistory, setSearchHistory] = useState(() => readStorage(HISTORY_KEY, []));
+  const [searchHistory, setSearchHistory] = useState(() => readStorage(HISTORY_KEY, []).slice(0, 1));
   const modeRef = useRef(null);
   const requestId = useRef(0);
 
@@ -27,8 +27,8 @@ export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
     setLoading(true);
     setError("");
     const params = new URLSearchParams();
+    params.set("q", mode.query);
     if (mode.type === "related") params.set("relatedToVideoId", mode.videoId);
-    else params.set("q", mode.query);
     if (pageToken) params.set("pageToken", pageToken);
     const cache = readStorage(CACHE_KEY, {});
     const cacheKey = `${mode.type}:${mode.type === "related" ? mode.videoId : mode.query.toLocaleLowerCase()}:${pageToken || "first"}`;
@@ -81,7 +81,7 @@ export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
       setError("");
       return;
     }
-    const mode = { type: "related", videoId: currentVideoId };
+    const mode = { type: "related", videoId: currentVideoId, query: currentVideoTitle || "music" };
     modeRef.current = mode;
     setHeading("More like this song");
     setVideos([]);
@@ -90,7 +90,7 @@ export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
     return () => {
       requestId.current++;
     };
-  }, [currentVideoId]);
+  }, [currentVideoId, currentVideoTitle]);
 
   const search = (event) => {
     event.preventDefault();
@@ -98,7 +98,7 @@ export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
     if (!searchText || !isHost) return;
     const mode = { type: "search", query: searchText };
     setSearchHistory((current) => {
-      const updated = [searchText, ...current.filter((item) => item.toLocaleLowerCase() !== searchText.toLocaleLowerCase())].slice(0, 8);
+      const updated = [searchText];
       writeStorage(HISTORY_KEY, updated);
       return updated;
     });
