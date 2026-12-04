@@ -168,12 +168,13 @@ function promoteHost(room) {
   }));
   if (room.playback) {
     const now = Date.now();
-    const elapsed = room.playback.playing
-      ? Math.max(0, (now - room.playback.updatedAt) / 1000)
-      : 0;
     room.playback = {
       ...room.playback,
-      time: Math.min(86400, room.playback.time + elapsed),
+      videoId: null,
+      title: "Nothing playing yet",
+      time: 0,
+      playing: false,
+      updatedBy: null,
       updatedAt: now,
     };
   }
