@@ -123,17 +123,23 @@ async function writeRoom(room) {
   return stored;
 }
 async function saveMessage(roomId, message) {
+  const room = await readRoom(roomId);
+  const messageTtl = room?.ownerId ? OWNER_ROOM_TTL_SECONDS : 86400;
   const stored = await redis([
     "LPUSH",
     `syncplay:messages:${roomId}`,
     JSON.stringify(message),
   ]);
   await redis(["LTRIM", `syncplay:messages:${roomId}`, 0, 99]);
-  await redis(["EXPIRE", `syncplay:messages:${roomId}`, 86400]);
+  await redis(["EXPIRE", `syncplay:messages:${roomId}`, messageTtl]);
   if (stored === null) {
     const room = memory.get(roomId);
     if (room) (room.messages ||= []).unshift(message);
   }
+}
+async function clearRoomMessages(room) {
+  delete room.messages;
+  await redis(["DEL", `syncplay:messages:${room.id}`]);
 }
 function pruneParticipants(room) {
   const now = Date.now();
@@ -285,7 +291,9 @@ export default async function handler(req, res) {
       const relatedVideoId = String(req.query.relatedToVideoId || '');
       if (!query && !/^[\w-]{11}$/.test(relatedVideoId)) return json(res, 400, { error: 'Enter a search query or choose a video for recommendations.' });
       const pageToken = String(req.query.pageToken || '').slice(0, 300);
-      const cacheKey = relatedVideoId ? `syncplay:related:${relatedVideoId}:${pageToken || 'first'}` : '';
+      const cacheKey = relatedVideoId
+        ? `syncplay:related:${relatedVideoId}:${pageToken || 'first'}`
+        : `syncplay:search:${encodeURIComponent(query.toLocaleLowerCase())}:${pageToken || 'first'}`;
       if (cacheKey) {
         const localHit = relatedCache.get(cacheKey);
         if (localHit && localHit.expiresAt > Date.now()) return json(res, 200, localHit.result);
@@ -325,10 +333,8 @@ export default async function handler(req, res) {
         thumbnail: item.snippet?.thumbnails?.medium?.url || item.snippet?.thumbnails?.default?.url || '',
       }));
       const result = { videos, nextPageToken: payload.nextPageToken || null };
-      if (cacheKey) {
-        relatedCache.set(cacheKey, { result, expiresAt: Date.now() + 3600000 });
-        await redis(['SET', cacheKey, JSON.stringify(result), 'EX', 3600]);
-      }
+      relatedCache.set(cacheKey, { result, expiresAt: Date.now() + 86400000 });
+      await redis(['SET', cacheKey, JSON.stringify(result), 'EX', 86400]);
       return json(res, 200, result);
     }
     if (parts[0] !== "rooms") return json(res, 404, { error: "Not found." });
@@ -346,6 +352,7 @@ export default async function handler(req, res) {
         if (mapping?.roomId && mapping?.userId) {
           const existingRoom = await readRoom(mapping.roomId);
           if (existingRoom?.ownerId === ownerId) {
+            await clearRoomMessages(existingRoom);
             const now = Date.now();
             let owner = existingRoom.participants.find(
               (participant) => participant.id === mapping.userId,

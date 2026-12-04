@@ -67,21 +67,29 @@
   .room-main .now-playing{flex:none}
   .room-main .mobile-room-bar{position:fixed;z-index:30;right:0;bottom:0;left:0;min-height:54px;margin:0;padding:8px 12px calc(8px + env(safe-area-inset-bottom));}
 }
-@media(orientation:landscape) and (max-height:560px){
+@media(orientation:landscape) and (max-height:600px){
   .topbar{height:48px}
-  .room-main{height:calc(100dvh - 48px);padding:6px;}
-  .room-main>.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(210px,32vw);gap:8px;}
-  .room-main .player-card{padding:7px;}
-  .room-main .video-wrap{flex:1 1 0;min-height:0;max-height:none;aspect-ratio:auto;}
-  .room-main .video-search{max-height:24dvh;margin:6px 0 0;padding:7px;}
-  .room-main .recommendations{max-height:14dvh;}
-  .room-main .video-results-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;}
-  .room-main .now-playing{padding:7px 3px;}
-  .room-main .mobile-room-bar{display:none;}
-  .room-main .side,.room-main .side.mobile-open{position:static;display:grid;width:auto;height:100%;min-height:0;padding:6px;grid-template-rows:minmax(0,38%) minmax(0,1fr);gap:7px;overflow:hidden;border:1px solid var(--line);border-radius:12px;box-shadow:none;transform:none;}
-  .room-main .side>.side-card,.room-main .side>.side-card:not(.mobile-panel-active){display:flex;min-height:0;max-height:none;}
-  .room-main .side>.room-panel{display:block;overflow:auto;}
-  .room-main .side>.chat-card{height:100%;min-height:0;}
-  .room-main .chat-messages{min-height:0;}
-  .room-main .mobile-side-heading,.room-main .mobile-side-backdrop{display:none;}
+  .room-main{height:calc(100dvh - 48px);min-height:0;padding:6px;overflow:hidden}
+  .room-main>.layout{position:relative;display:grid;height:100%;min-height:0;grid-template-columns:minmax(0,3fr) minmax(0,2fr);grid-template-rows:minmax(0,38fr) minmax(0,25fr) minmax(0,37fr);gap:7px;overflow:hidden}
+  .room-main .player-card,.room-main .side{position:static;display:contents;width:auto;height:auto;min-height:0;padding:0;border:0;overflow:visible;transform:none}
+  .room-main .side.mobile-chat-open,.room-main .side.mobile-chat-open.mobile-open{position:static;inset:auto;display:contents;width:auto;height:auto;padding:0;border:0;border-radius:0;overflow:visible;transform:none}
+  .room-main .mobile-video-actions-row{position:absolute;z-index:6;top:6px;left:6px;margin:0}
+  .room-main .video-wrap{grid-column:1;grid-row:1 / 4;width:100%;height:100%;min-height:0;max-height:none;aspect-ratio:auto;border-radius:10px}
+  .room-main .video-search{display:flex;flex-direction:column;grid-column:2;grid-row:1;min-height:0;max-height:none;margin:0;padding:7px;overflow:hidden}
+  .room-main .recommendations{display:flex;flex:1;flex-direction:column;min-height:0;max-height:none;overflow:hidden;margin-top:6px}
+  .room-main .video-results-grid{grid-template-columns:1fr;min-height:0;overflow-y:auto;gap:5px}
+  .room-main .video-result{display:flex;align-items:center;gap:7px;padding:4px}
+  .room-main .video-result .thumbnail-wrap{width:36%;height:auto;aspect-ratio:16/9;flex:none}
+  .room-main .video-result .result-copy{padding:4px}
+  .room-main .video-result .result-copy b{font-size:10px}
+  .room-main .video-result .result-copy small{font-size:9px}
+  .room-main .now-playing{position:absolute;z-index:5;left:7px;bottom:7px;width:calc(60% - 21px);padding:8px;border-radius:9px;background:#08080bd9;backdrop-filter:blur(8px)}
+  .room-main .mobile-room-bar,.room-main .mobile-side-heading,.room-main .mobile-side-backdrop{display:none!important}
+  .room-main .side>.side-card,.room-main .side>.side-card:not(.mobile-panel-active){display:flex;min-width:0;min-height:0;max-height:none;padding:8px;overflow:auto;border:1px solid var(--line);border-radius:10px;background:#11111a}
+  .room-main .side>.room-panel{grid-column:2;grid-row:2;display:block;overflow-y:auto}
+  .room-main .side>.chat-card{grid-column:2;grid-row:3;height:100%;min-height:0;overscroll-behavior:contain}
+  .room-main .chat-messages{min-height:0;max-height:none;overscroll-behavior:contain}
+  .room-main .room-panel .room-invite-details{display:none}
 }
+
+.search-history{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}.search-history>span{color:var(--muted);font-size:10px}.search-history button{padding:5px 8px;border:1px solid #ffffff12;border-radius:7px;background:#ffffff08;color:#ddd4ef;font-size:10px}.search-history button:hover{border-color:#9565f555;background:#9565f514}

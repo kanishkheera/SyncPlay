@@ -1,6 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
 import { request } from "../lib/api.js";
 
+const CACHE_KEY = "syncplay-video-search-cache-v1";
+const HISTORY_KEY = "syncplay-video-search-history-v1";
+const readStorage = (key, fallback) => {
+  try { return JSON.parse(localStorage.getItem(key) || "null") ?? fallback; }
+  catch { return fallback; }
+};
+const writeStorage = (key, value) => {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Storage unavailable or full. */ }
+};
+
 export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
   const [query, setQuery] = useState("");
   const [videos, setVideos] = useState([]);
@@ -8,6 +18,7 @@ export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [heading, setHeading] = useState("Recommended for you");
+  const [searchHistory, setSearchHistory] = useState(() => readStorage(HISTORY_KEY, []));
   const modeRef = useRef(null);
   const requestId = useRef(0);
 
@@ -19,9 +30,23 @@ export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
     if (mode.type === "related") params.set("relatedToVideoId", mode.videoId);
     else params.set("q", mode.query);
     if (pageToken) params.set("pageToken", pageToken);
+    const cache = readStorage(CACHE_KEY, {});
+    const cacheKey = `${mode.type}:${mode.type === "related" ? mode.videoId : mode.query.toLocaleLowerCase()}:${pageToken || "first"}`;
+    const cached = cache[cacheKey];
+    if (cached && Date.now() - cached.savedAt < 30 * 24 * 60 * 60 * 1000) {
+      if (id !== requestId.current) return;
+      const results = cached.data.videos || [];
+      setVideos((current) => append ? [...current, ...results.filter((v) => !current.some((item) => item.videoId === v.videoId))] : results);
+      setNextPageToken(cached.data.nextPageToken || "");
+      setLoading(false);
+      setError(results.length ? "" : "No videos found. Try another search.");
+      return;
+    }
     try {
       const data = await request(`youtube/search?${params}`);
       if (id !== requestId.current) return;
+      cache[cacheKey] = { data, savedAt: Date.now() };
+      writeStorage(CACHE_KEY, cache);
       const results = data.videos || [];
       setVideos((current) =>
         append
@@ -72,11 +97,25 @@ export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
     const searchText = query.trim();
     if (!searchText || !isHost) return;
     const mode = { type: "search", query: searchText };
+    setSearchHistory((current) => {
+      const updated = [searchText, ...current.filter((item) => item.toLocaleLowerCase() !== searchText.toLocaleLowerCase())].slice(0, 8);
+      writeStorage(HISTORY_KEY, updated);
+      return updated;
+    });
     modeRef.current = mode;
     setHeading(`Results for “${searchText}”`);
     setVideos([]);
     setNextPageToken("");
     loadPage({ mode });
+  };
+
+  const runPreviousSearch = (searchText) => {
+    setQuery(searchText);
+    modeRef.current = { type: "search", query: searchText };
+    setHeading(`Results for “${searchText}”`);
+    setVideos([]);
+    setNextPageToken("");
+    loadPage({ mode: modeRef.current });
   };
 
   const loadMore = () => {
@@ -102,6 +141,12 @@ export default function VideoSearch({ isHost, currentVideoId, onPlay }) {
           {loading && !nextPageToken ? "Searching…" : "Search"}
         </button>
       </form>
+      {isHost && searchHistory.length > 0 && (
+        <div className="search-history" aria-label="Previous searches">
+          <span>Previous searches</span>
+          {searchHistory.map((item) => <button key={item} type="button" onClick={() => runPreviousSearch(item)}>{item}</button>)}
+        </div>
+      )}
       {error && (
         <p className="search-error" role="status">
           {error}

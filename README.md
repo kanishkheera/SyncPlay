@@ -22,7 +22,7 @@ Push this repository to GitHub, then create **two Vercel projects** and import t
 
 Upstash Redis is required for room state to persist and synchronize across serverless instances.
 
-Creating a room reuses the room associated with the current browser's anonymous owner ID. The same room therefore returns on that browser after a refresh or later visit; clearing its site storage or using another browser creates a different owner identity. The app has no account login, so it cannot identify the same person across devices. Owned room state expires after 30 days without activity, and chat history expires after 24 hours.
+Creating a room reuses the room associated with the current browser's anonymous owner ID and starts a fresh chat conversation. Joining or reconnecting to a room preserves that room's chat. Clearing site storage or using another browser creates a different owner identity; the app has no account login, so it cannot identify the same person across devices. Owned room state and chat history expire after 30 days without activity. Search results and recommendations are cached in the browser so previous searches and previously shown suggestions can be reused without another YouTube API request.
 
 ### 2. Deploy the frontend
 

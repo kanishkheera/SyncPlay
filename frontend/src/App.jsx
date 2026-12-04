@@ -125,10 +125,21 @@ function useRoom() {
       localStorage.removeItem(`syncplay-user-${previousRoom.id}`);
     }
     refreshSequence.current += 1;
-    setRoom({ ...data.room, userId: data.userId });
+    const enteredRoom = { ...data.room, userId: data.userId };
+    roomRef.current = enteredRoom;
+    setRoom(enteredRoom);
     setMessages([]);
     cursor.current = "";
     setJoinedAt(Date.now());
+    try {
+      const history = await request(`rooms/${data.room.id}/messages`);
+      if (roomRef.current?.id === data.room.id) {
+        setMessages(history.messages || []);
+        cursor.current = history.cursor || "";
+      }
+    } catch {
+      /* The regular message poll will retry. */
+    }
     localStorage.setItem(`syncplay-user-${data.room.id}`, data.userId);
     history.replaceState({}, "", `?room=${data.room.id}`);
     return data;
@@ -235,6 +246,22 @@ export default function App() {
   notifyRef.current = notify;
   const noticeRoomRef = useRef(null);
   const seenMessageIdsRef = useRef(new Set());
+
+  useEffect(() => {
+    if (!mobileSidebarOpen || mobilePanelTab !== "chat") return;
+    const scrollY = window.scrollY;
+    const body = document.body;
+    const previous = { position: body.style.position, top: body.style.top, width: body.style.width };
+    body.style.position = "fixed";
+    body.style.top = `-${scrollY}px`;
+    body.style.width = "100%";
+    return () => {
+      body.style.position = previous.position;
+      body.style.top = previous.top;
+      body.style.width = previous.width;
+      window.scrollTo(0, scrollY);
+    };
+  }, [mobileSidebarOpen, mobilePanelTab]);
 
   useEffect(() => {
     if (!room?.id) {
