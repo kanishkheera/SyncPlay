@@ -74,7 +74,7 @@ export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle,
   };
 
   useEffect(() => {
-    if (!currentVideoId) {
+    if (!isHost || !currentVideoId) {
       setVideos([]);
       setNextPageToken("");
       setHeading("Recommended for you");
@@ -90,7 +90,7 @@ export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle,
     return () => {
       requestId.current++;
     };
-  }, [currentVideoId, currentVideoTitle]);
+  }, [isHost, currentVideoId, currentVideoTitle]);
 
   const search = (event) => {
     event.preventDefault();
@@ -147,12 +147,12 @@ export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle,
           {searchHistory.map((item) => <button key={item} type="button" onClick={() => runPreviousSearch(item)}>{item}</button>)}
         </div>
       )}
-      {error && (
+      {isHost && error && (
         <p className="search-error" role="status">
           {error}
         </p>
       )}
-      {(loading || videos.length > 0) && (
+      {isHost && (loading || videos.length > 0) && (
         <div className="recommendations">
           <div className="recommendation-heading">
             {heading}

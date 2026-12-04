@@ -48,7 +48,7 @@
   .room-main .now-playing{flex:none}
   .room-main .mobile-room-bar{flex:none}
   .room-main .room-panel .room-invite-details{display:none}
-  .room-main .side.mobile-chat-open{top:auto;right:0;bottom:8px;left:0;width:100%;height:min(58dvh,520px);padding:11px 12px calc(12px + env(safe-area-inset-bottom));border:0;border-top:1px solid var(--line);border-radius:18px 18px 0 0;box-shadow:0 -18px 60px #0009;transform:translateY(105%);transition:transform .22s ease;z-index:45}
+  .room-main .side.mobile-chat-open{top:auto;right:0;bottom:max(0px,env(safe-area-inset-bottom));left:0;width:100%;height:min(72dvh,560px);max-height:calc(100dvh - 58px - env(safe-area-inset-top) - env(safe-area-inset-bottom));padding:11px 12px calc(12px + env(safe-area-inset-bottom));border:0;border-top:1px solid var(--line);border-radius:18px 18px 0 0;box-shadow:0 -18px 60px #0009;transform:translateY(105%);transition:transform .22s ease;z-index:45}
   .room-main .side.mobile-chat-open.mobile-open{transform:translateY(0)}
   .room-main .side.mobile-chat-open .chat-card{display:flex;flex:1;min-height:0;height:auto}
   .room-main .side.mobile-chat-open .chat-messages{flex:1;min-height:0;max-height:none;overflow-y:auto}
@@ -67,18 +67,19 @@
   .room-main .recommendations{flex:1 1 0;min-height:0;max-height:none;overflow:auto}
   .room-main .now-playing{flex:none}
   .room-main .mobile-room-bar{position:fixed;z-index:30;right:0;bottom:0;left:0;min-height:54px;margin:0;padding:8px 12px calc(8px + env(safe-area-inset-bottom));}
+  .mobile-room-code{display:flex;align-items:center;gap:4px;padding:7px 9px;border:1px solid #9565f544;border-radius:9px;background:#9565f514;color:#bca2ef;font-size:9px;white-space:nowrap}.mobile-room-code b{color:#e7dcff;letter-spacing:.7px}
 }
 @media(orientation:landscape) and (max-height:600px){
   .topbar{height:36px;min-height:36px;padding:0 12px}
   .brand{gap:7px;font-size:15px;letter-spacing:-.3px}.logo{width:26px;height:26px;border-radius:8px}
   .top-right{gap:7px}.status{padding:5px 8px;font-size:9px}.avatar{width:26px;height:26px;font-size:9px}
   .room-main{height:calc(100dvh - 36px);min-height:0;padding:6px;overflow:hidden}
-  .room-main>.layout{position:relative;display:grid;height:100%;min-height:0;grid-template-columns:minmax(0,3fr) minmax(0,2fr);grid-template-rows:38px minmax(0,1fr);gap:7px;overflow:hidden}
+  .room-main>.layout{position:relative;display:grid;height:100%;min-height:0;grid-template-columns:minmax(0,3fr) minmax(0,1.7fr) 44px;grid-template-rows:minmax(0,1fr);gap:7px;overflow:hidden}
   .room-main .player-card,.room-main .side{position:static;display:contents;width:auto;height:auto;min-height:0;padding:0;border:0;overflow:visible;transform:none}
   .room-main .side.mobile-chat-open,.room-main .side.mobile-chat-open.mobile-open{position:static;inset:auto;display:contents;width:auto;height:auto;padding:0;border:0;border-radius:0;overflow:visible;transform:none}
   .room-main .mobile-video-actions-row{position:absolute;z-index:6;top:6px;left:6px;margin:0}
-  .room-main .video-wrap{grid-column:1;grid-row:1 / 3;width:100%;height:100%;min-height:0;max-height:none;aspect-ratio:auto;border-radius:10px}
-  .room-main .landscape-search-panel{grid-column:2;grid-row:2;min-width:0;min-height:0;overflow:hidden}
+  .room-main .video-wrap{grid-column:1;grid-row:1;width:100%;height:100%;min-height:0;max-height:none;aspect-ratio:auto;border-radius:10px}
+  .room-main .landscape-search-panel{grid-column:2;grid-row:1;min-width:0;min-height:0;overflow:hidden}
   .room-main .landscape-search-panel:not(.mobile-panel-active){display:none}
   .room-main .landscape-search-panel.mobile-panel-active{display:flex}
   .room-main .landscape-search-panel .video-search{display:flex;height:100%;flex-direction:column;min-height:0;max-height:none;margin:0;padding:7px;overflow:hidden}
@@ -91,14 +92,18 @@
   .room-main .video-result .result-copy small{font-size:9px}
   .room-main .now-playing{display:none!important}
   .room-main .mobile-room-bar,.room-main .mobile-side-heading,.room-main .mobile-side-backdrop{display:none!important}
-  .room-main .landscape-feature-tabs{grid-column:2;grid-row:1;display:flex;align-items:center;justify-content:space-between;gap:3px;min-width:0;padding:3px 5px;border:1px solid var(--line);border-radius:9px;background:#11111a}
-  .room-main .landscape-feature-tabs button{display:grid;place-items:center;gap:0;min-width:27px;padding:2px 5px;border-radius:6px;background:transparent;color:#c9c1da;font-size:10px}
+  .room-main .landscape-feature-tabs{grid-column:3;grid-row:1;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:6px;min-width:0;padding:5px 3px;border:1px solid var(--line);border-radius:9px;background:#11111a}
+  .room-main .landscape-feature-tabs button{display:grid;place-items:center;gap:2px;min-width:0;width:100%;padding:5px 2px;border-radius:6px;background:transparent;color:#c9c1da;font-size:10px}
   .room-main .landscape-feature-tabs button svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .room-main .landscape-feature-tabs button::after{font-size:7px;line-height:1;color:inherit}
+  .room-main .landscape-feature-tabs button[aria-label="Search videos"]::after{content:"Search"}
+  .room-main .landscape-feature-tabs button[aria-label="Listeners"]::after{content:"People"}
+  .room-main .landscape-feature-tabs button[aria-label="Room chat"]::after{content:"Chat"}
   .room-main .landscape-feature-tabs button[aria-pressed="true"]{background:#302343;color:#e6d8ff}
-  .room-main .landscape-feature-tabs .landscape-room-code{padding:0 4px;color:#d9c8ff;font-size:10px;letter-spacing:1px;white-space:nowrap}
-  .room-main .landscape-feature-tabs .landscape-room-action{min-width:0;padding:5px 6px;border-radius:6px;background:#29213b;color:#d6c1ff;font-size:9px;white-space:nowrap}
+  .room-main .landscape-feature-tabs .landscape-room-code{padding:5px 0;border-top:1px solid var(--line);color:#d9c8ff;font-size:7px;letter-spacing:.4px;text-align:center;overflow-wrap:anywhere}
+  .room-main .landscape-feature-tabs .landscape-room-action{min-width:0;width:100%;padding:5px 1px;border-radius:6px;background:#29213b;color:#d6c1ff;font-size:8px;white-space:nowrap}
   .room-main .landscape-feature-tabs .landscape-room-action.leave{background:#311c25;color:#ffb1b1}
-  .room-main .side>.side-card{grid-column:2;grid-row:2;min-width:0;min-height:0;max-height:none;padding:8px;overflow:auto;border:1px solid var(--line);border-radius:10px;background:#11111a}
+  .room-main .side>.side-card{grid-column:2;grid-row:1;min-width:0;min-height:0;max-height:none;padding:8px;overflow:auto;border:1px solid var(--line);border-radius:10px;background:#11111a}
   .room-main .side>.side-card:not(.mobile-panel-active){display:none!important}
   .room-main .side>.room-panel.mobile-panel-active{display:block;overflow-y:auto}
   .room-main .side>.chat-card.mobile-panel-active{display:flex;height:100%;min-height:0;flex-direction:column}

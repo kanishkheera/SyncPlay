@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Header from "./components/Header.jsx";
 import ChatPanel from "./components/ChatPanel.jsx";
-import ChatNotification from "./components/ChatNotification.jsx";
 import { RoomPanel } from "./components/RoomPanel.jsx";
 import VideoSearch from "./components/VideoSearch.jsx";
 import { request } from "./lib/api.js";
@@ -219,7 +218,6 @@ export default function App() {
   const [code, setCode] = useState("");
   const [chat, setChat] = useState("");
   const [chatSending, setChatSending] = useState(false);
-  const [messageNotice, setMessageNotice] = useState(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobilePanelTab, setMobilePanelTab] = useState("search");
   const [unreadCount, setUnreadCount] = useState(0);
@@ -267,7 +265,6 @@ export default function App() {
     if (!room?.id) {
       noticeRoomRef.current = null;
       seenMessageIdsRef.current.clear();
-      setMessageNotice(null);
       setUnreadCount(0);
       return;
     }
@@ -287,7 +284,6 @@ export default function App() {
       );
     });
     if (incoming.length) {
-      setMessageNotice(incoming[incoming.length - 1]);
       if (!(mobileSidebarOpen && mobilePanelTab === "chat"))
         setUnreadCount((count) => count + incoming.length);
     }
@@ -728,6 +724,7 @@ export default function App() {
             </div>
             {room && (
               <div className="mobile-room-bar">
+                <span className="mobile-room-code">Room <b>{room.id}</b></span>
                 <button
                   onClick={() => {
                     setMobilePanelTab("people");
@@ -812,10 +809,6 @@ export default function App() {
           subject to YouTube's embed and autoplay restrictions.
         </p>
       </main>
-      <ChatNotification
-        message={messageNotice}
-        onDismiss={() => setMessageNotice(null)}
-      />
       {toast && (
         <div className="toast" role="status">
           {toast}
