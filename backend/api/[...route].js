@@ -145,6 +145,9 @@ function pruneParticipants(room) {
   const now = Date.now();
   const departed = room.participants.filter((p) => now - p.seenAt >= PRESENCE_TIMEOUT_MS);
   room.participants = room.participants.filter((p) => now - p.seenAt < PRESENCE_TIMEOUT_MS);
+  room.playbackControllers = (room.playbackControllers || []).filter((id) =>
+    room.participants.some((participant) => participant.id === id),
+  );
   if (departed.some((p) => p.id === room.hostId)) {
     promoteHost(room);
   }
@@ -178,6 +181,7 @@ function promoteHost(room) {
 function removeParticipant(room, userId) {
   const departed = room.participants.filter((p) => p.id === userId);
   room.participants = room.participants.filter((p) => p.id !== userId);
+  room.playbackControllers = (room.playbackControllers || []).filter((id) => id !== userId);
   if (departed.some((p) => p.id === room.hostId)) {
     promoteHost(room);
   } else {
@@ -277,7 +281,7 @@ export default async function handler(req, res) {
       if (/^[A-Z0-9]{6}$/.test(target)) lockKey = `room:${target}`;
     } else if (
       parts[0] === "rooms" &&
-      ["state", "leave", "chat", "playback"].includes(parts[2]) &&
+      ["state", "leave", "chat", "playback", "controllers"].includes(parts[2]) &&
       (parts[2] === "state" ? method === "GET" : method === "POST")
     ) {
       const roomId = String(parts[1] || "").toUpperCase();
@@ -291,6 +295,19 @@ export default async function handler(req, res) {
       const relatedVideoId = String(req.query.relatedToVideoId || '');
       if (!query) return json(res, 400, { error: 'Enter a search query or choose a video for recommendations.' });
       if (relatedVideoId && !/^[\w-]{11}$/.test(relatedVideoId)) return json(res, 400, { error: 'Invalid video ID for recommendations.' });
+      const roomId = String(req.query.roomId || '').toUpperCase();
+      const userId = String(req.query.userId || '');
+      if (!/^[A-Z0-9]{6}$/.test(roomId) || !userId)
+        return json(res, 400, { error: 'Join a room before searching for videos.' });
+      const searchRoom = await readRoom(roomId);
+      if (!searchRoom || !searchRoom.participants.some((participant) => participant.id === userId))
+        return json(res, 403, { error: 'Join the room before searching for videos.' });
+      const activeControllerId = searchRoom.playbackControllers?.[0] || "";
+      const canSearch = activeControllerId
+        ? userId === activeControllerId
+        : userId === searchRoom.hostId;
+      if (!canSearch)
+        return json(res, 403, { error: 'The host has not granted you playback access.' });
       const pageToken = String(req.query.pageToken || '').slice(0, 300);
       const cacheKey = relatedVideoId
         ? `syncplay:related:${relatedVideoId}:${pageToken || 'first'}`
@@ -355,6 +372,7 @@ export default async function handler(req, res) {
           const existingRoom = await readRoom(mapping.roomId);
           if (existingRoom?.ownerId === ownerId) {
             await clearRoomMessages(existingRoom);
+            existingRoom.playbackControllers = [];
             const now = Date.now();
             let owner = existingRoom.participants.find(
               (participant) => participant.id === mapping.userId,
@@ -399,6 +417,7 @@ export default async function handler(req, res) {
         ownerId: ownerId || null,
         hostId: userId,
         participants: [participant],
+        playbackControllers: [],
         playback: null,
       };
       await writeRoom(room);
@@ -525,9 +544,30 @@ export default async function handler(req, res) {
       await saveMessage(roomId, message);
       return json(res, 200, { ok: true, message });
     }
-    if (parts[2] === "playback" && method === "POST") {
+    if (parts[2] === "controllers" && method === "POST") {
       if (req.body?.userId !== room.hostId)
-        return json(res, 403, { error: "Only the host can control playback." });
+        return json(res, 403, { error: "Only the host can grant playback access." });
+      const targetUserId = String(req.body?.targetUserId || "");
+      if (!room.participants.some((participant) => participant.id === targetUserId))
+        return json(res, 404, { error: "That member is no longer in the room." });
+      if (targetUserId === room.hostId)
+        return json(res, 400, { error: "The host already has playback access." });
+      const controllers = room.playbackControllers || [];
+      room.playbackControllers = req.body?.allowed
+        ? [targetUserId]
+        : controllers.filter((id) => id !== targetUserId);
+      await writeRoom(room);
+      return json(res, 200, { ok: true, playbackControllers: room.playbackControllers });
+    }
+    if (parts[2] === "playback" && method === "POST") {
+      const userId = String(req.body?.userId || "");
+      const activeControllerId = room.playbackControllers?.[0] || "";
+      const canControl = activeControllerId
+        ? userId === activeControllerId &&
+          room.participants.some((participant) => participant.id === userId)
+        : userId === room.hostId;
+      if (!canControl)
+        return json(res, 403, { error: "The host has not granted you playback access." });
       const videoId = req.body?.videoId || null;
       if (videoId && !/^[\w-]{11}$/.test(videoId))
         return json(res, 400, { error: "Invalid YouTube video ID." });
@@ -536,6 +576,7 @@ export default async function handler(req, res) {
         title: clean(req.body?.title, 120) || "YouTube video",
         time: Math.max(0, Math.min(86400, Number(req.body?.time) || 0)),
         playing: Boolean(req.body?.playing),
+        updatedBy: userId,
         updatedAt: Date.now(),
       };
       await writeRoom(room);

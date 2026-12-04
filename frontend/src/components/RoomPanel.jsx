@@ -4,6 +4,8 @@ export function RoomPanel({
   hostLeft,
   people,
   isHost,
+  playbackControllers = [],
+  onTogglePlaybackAccess,
   onCopy,
   onLeave,
   joinOpen,
@@ -47,7 +49,7 @@ export function RoomPanel({
           ? hostLeft
             ? "The host left. Playback has stopped. Create or join another room to listen together."
             : isHost
-            ? "You are the host. Share your invite link with friends."
+            ? "You are the host. Grant playback to one listener at a time."
             : "You joined this room. Playback is controlled by the host."
           : "Create a room to get an invite code. Friends can join using your website link."}
       </p>
@@ -66,10 +68,19 @@ export function RoomPanel({
               <div>
                 <div className="person-name">{person.name}</div>
                 <div className="person-role">
-                  {person.isHost ? "Room host" : "Listening now"}
+                  {person.isHost ? "Room host" : playbackControllers.includes(person.id) ? "Playback access" : "Listening now"}
                 </div>
               </div>
               <i className="online-dot" />
+              {isHost && !person.isHost && (
+                <button
+                  className={`playback-access-btn${playbackControllers.includes(person.id) ? " granted" : ""}`}
+                  onClick={() => onTogglePlaybackAccess?.(person.id, !playbackControllers.includes(person.id))}
+                  aria-label={`${playbackControllers.includes(person.id) ? "Revoke" : "Grant"} playback access for ${person.name}`}
+                >
+                  {playbackControllers.includes(person.id) ? "Revoke control" : "Allow control"}
+                </button>
+              )}
             </div>
           ))
         ) : (

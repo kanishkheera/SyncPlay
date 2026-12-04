@@ -11,7 +11,7 @@ const writeStorage = (key, value) => {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Storage unavailable or full. */ }
 };
 
-export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle, onPlay }) {
+export default function VideoSearch({ canControl, isHost, currentVideoId, currentVideoTitle, roomId, userId, onPlay }) {
   const [query, setQuery] = useState("");
   const [videos, setVideos] = useState([]);
   const [nextPageToken, setNextPageToken] = useState("");
@@ -29,6 +29,8 @@ export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle,
     const params = new URLSearchParams();
     params.set("q", mode.query);
     if (mode.type === "related") params.set("relatedToVideoId", mode.videoId);
+    params.set("roomId", roomId);
+    params.set("userId", userId);
     if (pageToken) params.set("pageToken", pageToken);
     const cache = readStorage(CACHE_KEY, {});
     const cacheKey = `${mode.type}:${mode.type === "related" ? mode.videoId : mode.query.toLocaleLowerCase()}:${pageToken || "first"}`;
@@ -74,7 +76,7 @@ export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle,
   };
 
   useEffect(() => {
-    if (!isHost || !currentVideoId) {
+    if (!canControl || !currentVideoId) {
       setVideos([]);
       setNextPageToken("");
       setHeading("Recommended for you");
@@ -90,12 +92,12 @@ export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle,
     return () => {
       requestId.current++;
     };
-  }, [isHost, currentVideoId, currentVideoTitle]);
+  }, [canControl, currentVideoId, currentVideoTitle]);
 
   const search = (event) => {
     event.preventDefault();
     const searchText = query.trim();
-    if (!searchText || !isHost) return;
+    if (!searchText || !canControl) return;
     const mode = { type: "search", query: searchText };
     setSearchHistory((current) => {
       const updated = [searchText];
@@ -130,29 +132,29 @@ export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle,
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           placeholder={
-            isHost
+            canControl
               ? "Search songs, artists, or videos"
-              : "Only the host can choose videos"
+              : isHost ? "Playback control is assigned to a listener" : "Ask the host for playback access"
           }
-          disabled={!isHost}
+          disabled={!canControl}
           aria-label="Search YouTube videos"
         />
-        <button disabled={!isHost || loading || !query.trim()}>
+        <button disabled={!canControl || loading || !query.trim()}>
           {loading && !nextPageToken ? "Searching…" : "Search"}
         </button>
       </form>
-      {isHost && searchHistory.length > 0 && (
+      {canControl && searchHistory.length > 0 && (
         <div className="search-history" aria-label="Previous searches">
           <span>Previous searches</span>
           {searchHistory.map((item) => <button key={item} type="button" onClick={() => runPreviousSearch(item)}>{item}</button>)}
         </div>
       )}
-      {isHost && error && (
+      {canControl && error && (
         <p className="search-error" role="status">
           {error}
         </p>
       )}
-      {isHost && (loading || videos.length > 0) && (
+      {canControl && (loading || videos.length > 0) && (
         <div className="recommendations">
           <div className="recommendation-heading">
             {heading}
@@ -164,7 +166,7 @@ export default function VideoSearch({ isHost, currentVideoId, currentVideoTitle,
                 className="video-result"
                 key={video.videoId}
                 onClick={() => onPlay(video)}
-                disabled={!isHost || loading}
+                disabled={!canControl || loading}
               >
                 <span className="thumbnail-wrap">
                   <img src={video.thumbnail} alt="" loading="lazy" />

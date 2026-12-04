@@ -160,14 +160,18 @@ function useRoom() {
       );
     return result;
   };
-  const savePlayback = (patch) =>
-    request(`rooms/${room.id}/playback`, {
+  const savePlayback = async (patch) => {
+    await request(`rooms/${room.id}/playback`, {
       method: "POST",
       body: JSON.stringify({
         userId: localStorage.getItem(`syncplay-user-${room.id}`),
         ...patch,
       }),
     });
+    setRoom((current) => current?.id === room.id
+      ? { ...current, playback: { ...current.playback, ...patch, updatedBy: room.userId, updatedAt: Date.now() } }
+      : current);
+  };
   const leave = async () => {
     const activeRoom = roomRef.current;
     if (!activeRoom) return;
@@ -230,18 +234,28 @@ export default function App() {
   const playerMountRef = useRef(null);
   const playerReadyRef = useRef(false);
   const playbackPublishInFlightRef = useRef(false);
+  const syncCommandUntilRef = useRef(0);
+  const syncCommandExpectedPlayingRef = useRef(false);
   const syncGuestPlaybackRef = useRef(null);
   const roomRef = useRef(room);
   roomRef.current = room;
   const isHost = !!room && !!room.userId && room.userId === room.hostId;
-  const isHostRef = useRef(isHost);
-  isHostRef.current = isHost;
+  const activeControllerId = room?.playbackControllers?.[0] || "";
+  const canControl = activeControllerId
+    ? room?.userId === activeControllerId
+    : isHost;
+  const canControlRef = useRef(canControl);
+  canControlRef.current = canControl;
   const notify = (text) => {
     setToast(text);
     setTimeout(() => setToast(""), 2600);
   };
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
+  const markSyncCommand = (playing) => {
+    syncCommandExpectedPlayingRef.current = playing;
+    syncCommandUntilRef.current = Date.now() + 2000;
+  };
   const noticeRoomRef = useRef(null);
   const seenMessageIdsRef = useRef(new Set());
 
@@ -284,7 +298,9 @@ export default function App() {
       );
     });
     if (incoming.length) {
-      if (!(mobileSidebarOpen && mobilePanelTab === "chat"))
+      const chatVisible = mobilePanelTab === "chat" &&
+        (mobileSidebarOpen || window.matchMedia("(orientation: landscape)").matches);
+      if (!chatVisible)
         setUnreadCount((count) => count + incoming.length);
     }
   }, [messages, room?.id, room?.userId, joinedAt, mobileSidebarOpen, mobilePanelTab]);
@@ -315,7 +331,8 @@ export default function App() {
     if (
       playbackPublishInFlightRef.current ||
       !activeRoom ||
-      activeRoom.userId !== activeRoom.hostId ||
+      (activeRoom.userId !== activeRoom.hostId &&
+        !(activeRoom.playbackControllers || []).includes(activeRoom.userId)) ||
       videoRemovedRef.current ||
       !playerReadyRef.current ||
       !player
@@ -339,6 +356,7 @@ export default function App() {
       title: video.title || "YouTube video",
       time: player.getCurrentTime?.() || 0,
       playing,
+      updatedBy: activeRoom.userId,
       ...overrides,
     };
     playbackPublishInFlightRef.current = true;
@@ -347,6 +365,12 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ userId: activeRoom.userId, ...state }),
       });
+      const playback = { ...state, updatedBy: activeRoom.userId, updatedAt: Date.now() };
+      const latestRoom = roomRef.current;
+      if (latestRoom?.id === activeRoom.id) {
+        roomRef.current = { ...latestRoom, playback };
+        setRoom((current) => current?.id === activeRoom.id ? { ...current, playback } : current);
+      }
     } catch (error) {
       notifyRef.current(error.message);
     } finally {
@@ -372,15 +396,15 @@ export default function App() {
         return;
       playerMountRef.current.replaceChildren();
       const playerElement = document.createElement("div");
-      playerElement.id = `syncplay-youtube-${isHost ? "host" : "guest"}`;
+      playerElement.id = `syncplay-youtube-${canControl ? "controller" : "guest"}`;
       playerMountRef.current.appendChild(playerElement);
       playerRef.current = new window.YT.Player(playerElement, {
         width: "100%",
         height: "100%",
         videoId: "",
         playerVars: {
-          controls: 1,
-          disablekb: 0,
+          controls: canControl ? 1 : 0,
+          disablekb: canControl ? 0 : 1,
           fs: 1,
           playsinline: 1,
           rel: 0,
@@ -397,12 +421,14 @@ export default function App() {
             if (!active) return;
             if (
               [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.ENDED].includes(event.data) &&
-              isHostRef.current
+              canControlRef.current &&
+              (Date.now() >= syncCommandUntilRef.current ||
+                (event.data === window.YT.PlayerState.PLAYING) !== syncCommandExpectedPlayingRef.current)
             ) {
               publishRef.current({
                 playing: event.data === window.YT.PlayerState.PLAYING,
               });
-            } else if (!isHostRef.current) {
+            } else if (!canControlRef.current) {
               syncGuestPlaybackRef.current?.();
             }
           },
@@ -438,15 +464,16 @@ export default function App() {
       playerReadyRef.current = false;
       setPlayerReady(false);
     };
-  }, [room?.id, isHost]);
+  }, [room?.id, canControl]);
 
   const state = room?.playback;
   useEffect(() => {
     const player = playerRef.current;
-    if (!playerReady || !player || !room?.id || isHost || !state) return;
+      if (!playerReady || !player || !room?.id || !state || state.updatedBy === room.userId || (!state.updatedBy && isHost)) return;
     const syncPlayback = () => {
       if (!state.videoId) {
         if (syncedVideoIdRef.current) {
+          markSyncCommand(false);
           player.stopVideo();
           syncedVideoIdRef.current = "";
         }
@@ -461,6 +488,7 @@ export default function App() {
         if (syncedVideoIdRef.current !== state.videoId) {
           syncedVideoIdRef.current = state.videoId;
           const command = state.playing ? "loadVideoById" : "cueVideoById";
+          markSyncCommand(state.playing);
           player[command]({ videoId: state.videoId, startSeconds: targetTime });
         }
         return;
@@ -470,8 +498,10 @@ export default function App() {
         [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.CUED].includes(playerState)
       ) {
         const actualTime = player.getCurrentTime?.() || 0;
-        if (Math.abs(actualTime - targetTime) > 3)
+        if (Math.abs(actualTime - targetTime) > 3) {
+          markSyncCommand(state.playing);
           player.seekTo(targetTime, true);
+        }
       }
       if (
         state.playing &&
@@ -480,13 +510,17 @@ export default function App() {
           window.YT.PlayerState.CUED,
           window.YT.PlayerState.ENDED,
         ].includes(playerState)
-      )
+      ) {
+        markSyncCommand(true);
         player.playVideo();
+      }
       if (
         !state.playing &&
         [window.YT.PlayerState.PLAYING, window.YT.PlayerState.BUFFERING].includes(playerState)
-      )
+      ) {
+        markSyncCommand(false);
         player.pauseVideo();
+      }
     };
     syncGuestPlaybackRef.current = syncPlayback;
     syncPlayback();
@@ -496,13 +530,19 @@ export default function App() {
       if (syncGuestPlaybackRef.current === syncPlayback)
         syncGuestPlaybackRef.current = null;
     };
-  }, [room?.id, isHost, playerReady, state?.videoId, state?.playing, state?.time, state?.updatedAt]);
+  }, [room?.id, room?.userId, isHost, playerReady, state?.videoId, state?.playing, state?.time, state?.updatedAt, state?.updatedBy]);
 
   useEffect(() => {
     const timer = setInterval(() => {
       const player = playerRef.current;
       if (!playerReadyRef.current || !player) return;
-      if (isHostRef.current && player.getVideoData?.()?.video_id)
+      const activeRoom = roomRef.current;
+      const controlsCurrentVideo = activeRoom &&
+        (activeRoom.userId === activeRoom.hostId ||
+          (activeRoom.playbackControllers || []).includes(activeRoom.userId));
+      const ownsPlaybackUpdate = activeRoom?.playback?.updatedBy === activeRoom?.userId ||
+        (!activeRoom?.playback?.updatedBy && activeRoom?.userId === activeRoom?.hostId);
+      if (canControlRef.current && controlsCurrentVideo && ownsPlaybackUpdate && player.getVideoData?.()?.video_id)
         publishRef.current();
     }, 2500);
     return () => clearInterval(timer);
@@ -541,8 +581,8 @@ export default function App() {
 
   const playVideo = async (video) => {
     const videoId = video.videoId;
-    if (!isHost || !playerReady)
-      return notify("Only the host can change the song.");
+    if (!canControl || !playerReady)
+      return notify("Ask the host for playback access.");
     try {
       videoRemovedRef.current = false;
       requestedVideoIdRef.current = videoId;
@@ -558,7 +598,7 @@ export default function App() {
     }
   };
   const removeVideo = async () => {
-    if (!isHost || !room) return;
+    if (!canControl || !room) return;
     videoRemovedRef.current = true;
     requestedVideoIdRef.current = "";
     playerRef.current?.stopVideo?.();
@@ -614,6 +654,21 @@ export default function App() {
       notify(`Room code: ${room.id}`);
     }
   };
+  const togglePlaybackAccess = async (targetUserId, allowed) => {
+    if (!isHost || !room) return;
+    try {
+      const result = await request(`rooms/${room.id}/controllers`, {
+        method: "POST",
+        body: JSON.stringify({ userId: room.userId, targetUserId, allowed }),
+      });
+      setRoom((current) => current?.id === room.id
+        ? { ...current, playbackControllers: result.playbackControllers || [] }
+        : current);
+      notify(allowed ? "Playback access granted." : "Playback access revoked.");
+    } catch (error) {
+      notify(error.message);
+    }
+  };
   const leaveRoom = async () => {
     try {
       await leave();
@@ -625,7 +680,7 @@ export default function App() {
   return (
     <>
       <Header online={online} name={name} />
-      <main className={room ? "room-main" : ""}>
+      <main className={room ? `room-main${mobileSidebarOpen && mobilePanelTab === "chat" ? " mobile-chat-active" : ""}` : ""}>
         <div className="heading-row">
           <div>
             <div className="eyebrow">Your shared listening space</div>
@@ -684,11 +739,12 @@ export default function App() {
             {room && (
               <div className="mobile-video-actions mobile-video-actions-row">
                 <button onClick={copyInvite}>Invite</button>
+                <button className="mobile-room-code" onClick={copyRoomCode}>Room <b>{room.id}</b></button>
                 <button onClick={leaveRoom}>Leave</button>
               </div>
             )}
             <div className="video-wrap">
-              <div className="yt-mount" ref={playerMountRef} />
+              <div className={`yt-mount${canControl ? "" : " view-only"}`} ref={playerMountRef} />
               {!state?.videoId && (
                 <div className="empty-player">
                   <div className="play-orb">▶</div>
@@ -701,9 +757,12 @@ export default function App() {
             </div>
             <div className={`landscape-search-panel${mobilePanelTab === "search" ? " mobile-panel-active" : ""}`}>
               <VideoSearch
-                isHost={isHost && playerReady}
+                canControl={canControl && playerReady}
+                isHost={isHost}
                 currentVideoId={state?.videoId}
                 currentVideoTitle={state?.title}
+                roomId={room.id}
+                userId={room.userId}
                 onPlay={playVideo}
               />
             </div>
@@ -716,12 +775,12 @@ export default function App() {
                   {room
                     ? !room.hostId
                       ? "The host left · playback stopped"
-                      : `Connected to room ${room.id}${isHost ? " · You are the host" : " · Watching the host"}`
+                      : `Connected to room ${room.id}${isHost ? activeControllerId ? " · Playback control delegated" : " · You are the host" : canControl ? " · Playback control granted" : " · Watching the host"}`
                     : "Create or join a room to start"}
                 </div>
               </div>
               <div className="track-actions">
-                {isHost && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
+                {canControl && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
               <span className="playing-tag">
                 {room
                   ? !room.hostId
@@ -768,7 +827,7 @@ export default function App() {
             <div className="landscape-feature-tabs" aria-label="Room features">
               <button type="button" aria-label="Search videos" aria-pressed={mobilePanelTab === "search"} onClick={() => setMobilePanelTab("search")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg></button>
               <button type="button" aria-label="Listeners" aria-pressed={mobilePanelTab === "people"} onClick={() => setMobilePanelTab("people")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19v-1.4a5.5 5.5 0 0 1 11 0V19M16 5.5a3.1 3.1 0 0 1 0 6M17 14a4.5 4.5 0 0 1 3.5 4.4V19"/></svg></button>
-              <button type="button" aria-label="Room chat" aria-pressed={mobilePanelTab === "chat"} onClick={() => setMobilePanelTab("chat")}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg></button>
+              <button type="button" aria-label={unreadCount ? `Room chat, ${unreadCount} unread messages` : "Room chat"} aria-pressed={mobilePanelTab === "chat"} onClick={() => { setMobilePanelTab("chat"); setUnreadCount(0); }}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg>{unreadCount > 0 && <i className="landscape-unread-badge">{unreadCount > 99 ? "99+" : unreadCount}</i>}</button>
               <button type="button" className="landscape-room-code" onClick={copyRoomCode} aria-label="Copy room code">{room?.id}</button>
               <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
               <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>Leave</button>
@@ -789,6 +848,8 @@ export default function App() {
               hostLeft={!!room && !room.hostId}
               people={room?.participants || []}
               isHost={isHost}
+              playbackControllers={room?.playbackControllers || []}
+              onTogglePlaybackAccess={togglePlaybackAccess}
               onCopy={copyInvite}
               onLeave={leaveRoom}
               joinOpen={joinOpen}
