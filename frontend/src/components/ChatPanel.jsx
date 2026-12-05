@@ -69,7 +69,9 @@ export default function ChatPanel({
                 </div>
                 {message.replyTo?.text && <div className="chat-reply-quote"><b>{message.replyTo.name}</b><span>{message.replyTo.text}</span></div>}
                 <p>{message.text}</p>
-                <button type="button" className="chat-reply-button" onClick={() => { setReplyTo({ id: message.id, name: message.name, text: message.text }); inputRef.current?.focus(); }}>Reply</button>
+                <button type="button" className="chat-reply-button" aria-label={`Reply to ${message.name}`} title="Reply" onClick={() => { setReplyTo({ id: message.id, name: message.name, text: message.text }); inputRef.current?.focus(); }}>
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h9a7 7 0 0 1 7 7v3" /></svg>
+                </button>
               </article>
             );
           })
