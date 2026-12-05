@@ -909,8 +909,9 @@ export default function App() {
       });
       driftCandidateRef.current = driftObservation.candidate;
       const baseRate = Number(playback.playbackRate) || 1;
-      const canSmoothCorrect = !canControlRef.current && playback.playing &&
-        playerState === PLAYER_STATE.PLAYING;
+      // Keep followers at YouTube's shared playback rate. Automatic rate
+      // changes made their video feel as though it was speeding up or slowing down.
+      const canSmoothCorrect = false;
       const previousRateCorrection = driftRateCorrectionRef.current;
       const rateCorrection = planSmoothDriftCorrection({
         drift: playbackPositionAt(playback, syncNow + serverClockOffset.current) - local.currentTime,
