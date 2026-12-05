@@ -89,6 +89,7 @@ function useRoom() {
       });
     } catch (error) {
       setOnline(false);
+      if (error.data?.kicked && typeof window !== "undefined") window.dispatchEvent(new Event("syncplay:kicked"));
       if ([403, 404, 410].includes(error.status)) discardInvalidRoomSession(roomRef.current?.id);
     } finally {
       refreshInFlight.current = false;
@@ -145,6 +146,7 @@ function useRoom() {
         });
       } catch (error) {
         if (active && [403, 404, 410].includes(error.status)) {
+          if (error.data?.kicked && typeof window !== "undefined") window.dispatchEvent(new Event("syncplay:kicked"));
           setOnline(false);
           discardInvalidRoomSession(room.id);
         }
@@ -164,6 +166,21 @@ function useRoom() {
       document.removeEventListener("visibilitychange", heartbeatWhenVisible);
     };
   }, [room?.id, room?.userId, room?.status]);
+  useEffect(() => {
+    if (!room?.id || !room?.userId || room.userId === room.hostId || room.status === "ended") return undefined;
+    const activeRoom = room;
+    const leaveOnPageHide = () => {
+      const sessionToken = localStorage.getItem(`syncplay-session-${activeRoom.id}`) || "";
+      const params = new URLSearchParams({ userId: activeRoom.userId });
+      const apiBase = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
+      const url = `${apiBase}/rooms/${activeRoom.id}/leave?${params}`;
+      const body = new Blob([JSON.stringify({ userId: activeRoom.userId, sessionToken })], { type: "application/json" });
+      if (navigator.sendBeacon) navigator.sendBeacon(url, body);
+      else fetch(url, { method: "POST", body, keepalive: true });
+    };
+    window.addEventListener("pagehide", leaveOnPageHide);
+    return () => window.removeEventListener("pagehide", leaveOnPageHide);
+  }, [room?.id, room?.userId, room?.hostId, room?.status]);
   useEffect(() => {
     if (room?.status === "ended") return undefined;
     pollMessages();
@@ -440,6 +457,7 @@ export default function App() {
   const [roomBusy, setRoomBusy] = useState(false);
   const [endConfirmationOpen, setEndConfirmationOpen] = useState(false);
   const [endTarget, setEndTarget] = useState(null);
+  const [kickTarget, setKickTarget] = useState(null);
   const endRequestInFlight = useRef(false);
   const handledEndedRoomRef = useRef("");
   useEffect(() => {
@@ -481,6 +499,11 @@ export default function App() {
   };
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
+  useEffect(() => {
+    const onKicked = () => notifyRef.current("You have been removed from the room by the host.");
+    window.addEventListener("syncplay:kicked", onKicked);
+    return () => window.removeEventListener("syncplay:kicked", onKicked);
+  }, []);
   const membershipSnapshotRef = useRef(null);
   useEffect(() => {
     if (!room?.id) {
@@ -1172,6 +1195,27 @@ export default function App() {
       notify(error.message);
     }
   };
+  const kickMember = async () => {
+    if (!isHost || !room || !kickTarget || roomBusy) return;
+    setRoomBusy(true);
+    try {
+      const result = await request(`rooms/${room.id}/kick`, {
+        method: "POST",
+        body: JSON.stringify({
+          userId: room.userId,
+          targetUserId: kickTarget.id,
+          sessionToken: localStorage.getItem(`syncplay-session-${room.id}`) || "",
+        }),
+      });
+      setRoom({ ...result.room, userId: room.userId });
+      notify(`${kickTarget.name} was removed from the room by the host.`);
+      setKickTarget(null);
+    } catch (error) {
+      notify(error.message);
+    } finally {
+      setRoomBusy(false);
+    }
+  };
   const leaveRoom = async () => {
     if (roomBusy) return;
     if (isHost) {
@@ -1388,6 +1432,7 @@ export default function App() {
                   activePlaybackControllerId={activeControllerId}
                   playbackControllers={room?.playbackControllers || []}
                   onSetPlaybackController={setPlaybackController}
+                  onKickMember={setKickTarget}
                   onCopy={copyInvite}
                   onLeave={leaveRoom}
                   joinOpen={joinOpen}
@@ -1430,6 +1475,7 @@ export default function App() {
               activePlaybackControllerId={activeControllerId}
               playbackControllers={room?.playbackControllers || []}
               onSetPlaybackController={setPlaybackController}
+              onKickMember={setKickTarget}
               onCopy={copyInvite}
               onLeave={leaveRoom}
               joinOpen={joinOpen}
@@ -1467,6 +1513,18 @@ export default function App() {
             <div className="room-dialog-actions">
               <button className="btn primary" onClick={rejoinPendingRoom} disabled={roomBusy}>{roomBusy ? "Reconnecting…" : "Rejoin Room"}</button>
               <button className="btn" onClick={leavePendingRoom} disabled={roomBusy}>Leave Room</button>
+            </div>
+          </section>
+        </div>
+      )}
+      {kickTarget && (
+        <div className="room-dialog-backdrop" role="presentation">
+          <section className="room-dialog" role="alertdialog" aria-modal="true" aria-labelledby="kick-member-title">
+            <h2 id="kick-member-title">Remove member?</h2>
+            <p>Are you sure you want to remove this member?</p>
+            <div className="room-dialog-actions">
+              <button className="btn" onClick={() => setKickTarget(null)} disabled={roomBusy}>Cancel</button>
+              <button className="btn kick-confirm" onClick={kickMember} disabled={roomBusy}>{roomBusy ? "Removing…" : "Kick Member"}</button>
             </div>
           </section>
         </div>

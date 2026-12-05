@@ -8,6 +8,7 @@ export function RoomPanel({
   exitLabel,
   activePlaybackControllerId,
   onSetPlaybackController,
+  onKickMember,
   onCopy,
   onLeave,
   joinOpen,
@@ -67,13 +68,19 @@ export function RoomPanel({
                 <div className="person-name">{person.name || "Member"}</div>
                 <div className="person-role">
                   {person.isHost ? "Room host" : isActiveController ? "Playback controller" : "Listener"}
+                  {person.online === false ? " · Away" : ""}
                 </div>
               </div>
               {person.flagged === true && <span className="member-flag-indicator" role="img" aria-label="Flagged member">!</span>}
-              <i className="online-dot" />
+              <i className={`online-dot${person.online === false ? " offline" : ""}`} aria-label={person.online === false ? "Away" : "Online"} />
               {isHost && !person.isHost && !isActiveController && (
                 <button className="playback-access-btn" onClick={() => onSetPlaybackController?.(person.id)} aria-label={`Give playback control to ${person.name}`}>
                   Give control
+                </button>
+              )}
+              {isHost && !person.isHost && (
+                <button className="kick-member-btn" onClick={() => onKickMember?.(person)} aria-label={`Kick ${person.name} from the room`}>
+                  Kick
                 </button>
               )}
               {isHost && person.isHost && isActiveController && <span className="active-controller-tag">Controls playback</span>}

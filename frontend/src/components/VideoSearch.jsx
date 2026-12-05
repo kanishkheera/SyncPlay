@@ -1,8 +1,25 @@
 import React, { useEffect, useRef, useState } from "react";
 import { request } from "../lib/api.js";
+import { addSearchHistory, searchHistoryStorageKey } from "../lib/searchHistory.js";
 
 const CACHE_KEY = "syncplay-video-search-cache-v1";
-const HISTORY_KEY = "syncplay-video-search-history-v1";
+const LEGACY_HISTORY_KEY = "syncplay-video-search-history-v1";
+const getHistoryKey = () => {
+  let profileId = localStorage.getItem("syncplay-search-profile-id");
+  if (!profileId) {
+    profileId = globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    try { localStorage.setItem("syncplay-search-profile-id", profileId); } catch { /* Storage unavailable. */ }
+  }
+  return searchHistoryStorageKey(profileId);
+};
+const readSearchHistory = () => {
+  const key = getHistoryKey();
+  const current = readStorage(key, null);
+  if (Array.isArray(current)) return current;
+  const legacy = readStorage(LEGACY_HISTORY_KEY, []);
+  if (Array.isArray(legacy) && legacy.length) writeStorage(key, legacy);
+  return Array.isArray(legacy) ? legacy : [];
+};
 const readStorage = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key) || "null") ?? fallback; }
   catch { return fallback; }
@@ -18,7 +35,7 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [heading, setHeading] = useState("Recommended for you");
-  const [searchHistory, setSearchHistory] = useState(() => readStorage(HISTORY_KEY, []).slice(0, 1));
+  const [searchHistory, setSearchHistory] = useState(readSearchHistory);
   const modeRef = useRef(null);
   const requestId = useRef(0);
 
@@ -103,8 +120,8 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
     if (!searchText || !canControl) return;
     const mode = { type: "search", query: searchText };
     setSearchHistory((current) => {
-      const updated = [searchText];
-      writeStorage(HISTORY_KEY, updated);
+      const updated = addSearchHistory(current, searchText);
+      writeStorage(getHistoryKey(), updated);
       return updated;
     });
     modeRef.current = mode;

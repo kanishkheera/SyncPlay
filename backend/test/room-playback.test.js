@@ -169,7 +169,67 @@ test("a guest can leave without removing the host or another guest", async () =>
   const state = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
   assert.deepEqual(state.payload.room.participants.map((person) => person.id), [hostId, guestTwo.payload.userId]);
   const messages = await call("GET", `rooms/${roomId}/messages`, { query: { userId: hostId } });
-  assert.ok(messages.payload.messages.some((message) => message.kind === "system" && message.text === "One left the room"));
+  assert.ok(messages.payload.messages.some((message) => message.kind === "system" && message.text === "One left the room."));
+});
+
+test("pagehide beacon credentials can remove a guest and publish their departure", async () => {
+  const { roomId, hostId } = await createRoom();
+  const guest = await call("POST", "rooms/join", { body: { name: "Beacon Guest", roomId } });
+  const left = await call("POST", `rooms/${roomId}/leave`, {
+    query: { userId: guest.payload.userId, sessionToken: guest.payload.sessionToken },
+    body: {},
+  });
+  assert.equal(left.statusCode, 200);
+  const state = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
+  assert.deepEqual(state.payload.room.participants.map((person) => person.id), [hostId]);
+  const messages = await call("GET", `rooms/${roomId}/messages`, { query: { userId: hostId } });
+  assert.ok(messages.payload.messages.some((message) => message.text === "Beacon Guest left the room."));
+});
+
+test("only the host can kick a guest, and a kicked session cannot reconnect", async () => {
+  const { roomId, hostId } = await createRoom();
+  const target = await call("POST", "rooms/join", { body: { name: "Target", roomId } });
+  const otherGuest = await call("POST", "rooms/join", { body: { name: "Other", roomId } });
+  const stored = globalThis.__syncplayRooms.get(roomId);
+  stored.participants.find((person) => person.id === target.payload.userId).flagged = true;
+
+  const guestKick = await call("POST", `rooms/${roomId}/kick`, {
+    body: { userId: otherGuest.payload.userId, targetUserId: target.payload.userId },
+  });
+  assert.equal(guestKick.statusCode, 403);
+  const hostKick = await call("POST", `rooms/${roomId}/kick`, {
+    body: { userId: hostId, targetUserId: target.payload.userId },
+  });
+  assert.equal(hostKick.statusCode, 200);
+  assert.deepEqual(hostKick.payload.room.participants.map((person) => person.id), [hostId, otherGuest.payload.userId]);
+  assert.equal(hostKick.payload.room.participants.filter((person) => person.flagged).length, 0);
+  const messages = await call("GET", `rooms/${roomId}/messages`, { query: { userId: otherGuest.payload.userId } });
+  assert.ok(messages.payload.messages.some((message) => message.text === "Target was removed from the room by the host."));
+
+  const kickedState = await call("GET", `rooms/${roomId}/state`, { query: { userId: target.payload.userId } });
+  assert.equal(kickedState.statusCode, 403);
+  assert.equal(kickedState.payload.kicked, true);
+  const reconnect = await call("POST", "rooms/reconnect", { body: { roomId, userId: target.payload.userId } });
+  assert.equal(reconnect.statusCode, 403);
+  const rejoin = await call("POST", "rooms/join", { body: { roomId, name: "Target" } });
+  assert.equal(rejoin.statusCode, 200);
+  assert.notEqual(rejoin.payload.userId, target.payload.userId);
+});
+
+test("the host cannot kick themselves and kicking an active controller restores host playback control", async () => {
+  const { roomId, hostId } = await createRoom();
+  const target = await call("POST", "rooms/join", { body: { name: "Controller", roomId } });
+  const selfKick = await call("POST", `rooms/${roomId}/kick`, { body: { userId: hostId, targetUserId: hostId } });
+  assert.equal(selfKick.statusCode, 400);
+  await call("POST", `rooms/${roomId}/controllers`, {
+    body: { userId: hostId, targetUserId: target.payload.userId, baseControlVersion: 0 },
+  });
+  const kicked = await call("POST", `rooms/${roomId}/kick`, {
+    body: { userId: hostId, targetUserId: target.payload.userId },
+  });
+  assert.equal(kicked.statusCode, 200);
+  assert.equal(kicked.payload.room.activePlaybackControllerId, hostId);
+  assert.equal(kicked.payload.room.playbackControlVersion, 2);
 });
 
 test("only the host can atomically end a room and ended rooms reject join, reconnect, and playback", async () => {
@@ -546,7 +606,46 @@ test("a stale delegated controller returns to the host after presence timeout", 
   const guestAction = await call("POST", `rooms/${roomId}/playback`, {
     body: playbackBody(guest.payload.userId, "guest-tab-identity", 1, room.playback, { playbackControlVersion: 1 }),
   });
-  assert.equal(guestAction.statusCode, 409);
+  assert.equal(guestAction.statusCode, 403);
+  assert.equal(room.participants.some((person) => person.id === hostId), true);
+});
+
+test("presence grace marks a guest away, then restores Online on heartbeat without duplicating them", async () => {
+  const { roomId, hostId } = await createRoom();
+  const guest = await call("POST", "rooms/join", { body: { name: "Returning Guest", roomId } });
+  const storedRoom = globalThis.__syncplayRooms.get(roomId);
+  storedRoom.participants.find((person) => person.id === guest.payload.userId).seenAt = Date.now() - 45_000;
+  const away = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
+  const awayMember = away.payload.room.participants.find((person) => person.id === guest.payload.userId);
+  assert.equal(awayMember.online, false);
+  const heartbeat = await call("POST", `rooms/${roomId}/heartbeat`, { body: { userId: guest.payload.userId } });
+  assert.equal(heartbeat.statusCode, 200);
+  const returned = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
+  assert.equal(returned.payload.room.participants.filter((person) => person.id === guest.payload.userId).length, 1);
+  assert.equal(returned.payload.room.participants.find((person) => person.id === guest.payload.userId).online, true);
+});
+
+test("heartbeat expiry removes simultaneous stale guests, announces each, and preserves the disconnected host", async () => {
+  const { roomId, hostId } = await createRoom();
+  const guestOne = await call("POST", "rooms/join", { body: { name: "Expired One", roomId } });
+  const guestTwo = await call("POST", "rooms/join", { body: { name: "Expired Two", roomId } });
+  const watcher = await call("POST", "rooms/join", { body: { name: "Watcher", roomId } });
+  const storedRoom = globalThis.__syncplayRooms.get(roomId);
+  storedRoom.participants.find((person) => person.id === guestOne.payload.userId).seenAt = Date.now() - 120_000;
+  storedRoom.participants.find((person) => person.id === guestTwo.payload.userId).seenAt = Date.now() - 120_000;
+  storedRoom.participants.find((person) => person.id === hostId).seenAt = Date.now() - 120_000;
+  const state = await call("GET", `rooms/${roomId}/state`, { query: { userId: watcher.payload.userId } });
+  assert.deepEqual(state.payload.room.participants.map((person) => person.id), [hostId, watcher.payload.userId]);
+  assert.equal(state.payload.room.participants.find((person) => person.id === hostId).online, false);
+  const messages = await call("GET", `rooms/${roomId}/messages`, { query: { userId: watcher.payload.userId } });
+  assert.ok(messages.payload.messages.some((message) => message.text === "Expired One left the room."));
+  assert.ok(messages.payload.messages.some((message) => message.text === "Expired Two left the room."));
+
+  const restored = await call("POST", "rooms/reconnect", { body: { roomId, userId: guestOne.payload.userId } });
+  assert.equal(restored.statusCode, 200);
+  const afterReturn = await call("GET", `rooms/${roomId}/state`, { query: { userId: watcher.payload.userId } });
+  assert.equal(afterReturn.payload.room.participants.filter((person) => person.id === guestOne.payload.userId).length, 1);
+  assert.equal(afterReturn.payload.room.participants.find((person) => person.id === guestOne.payload.userId).isHost, false);
 });
 
 test("Upstash playback compare-and-write commits only one command at a revision", async () => {
@@ -650,7 +749,10 @@ test("a missing Redis key does not fall back to a stale warm-instance room", asy
   const previousFetch = globalThis.fetch;
   process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
   process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
-  globalThis.fetch = async () => ({ ok: true, json: async () => ({ result: null }) });
+  globalThis.fetch = async (_url, options) => {
+    const [command] = JSON.parse(options.body);
+    return { ok: true, json: async () => ({ result: command === "SET" ? "OK" : command === "EVAL" ? 1 : null }) };
+  };
   try {
     const response = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
     assert.equal(response.statusCode, 404);

@@ -12,6 +12,8 @@ const relatedCache =
   globalThis.__syncplayRelated || (globalThis.__syncplayRelated = new Map());
 const PRESENCE_WRITE_INTERVAL_MS = 10_000;
 const CONTROLLER_PRESENCE_TIMEOUT_MS = 60_000;
+const PRESENCE_GRACE_MS = Math.max(15_000, Number(process.env.SYNCPLAY_PRESENCE_GRACE_MS) || 90_000);
+const PRESENCE_OFFLINE_MS = Math.min(PRESENCE_GRACE_MS, Math.max(15_000, Number(process.env.SYNCPLAY_PRESENCE_OFFLINE_MS) || 30_000));
 const OWNER_ROOM_TTL_SECONDS = 30 * 24 * 60 * 60;
 const ENDED_ROOM_TTL_SECONDS = 24 * 60 * 60;
 const PLAYBACK_RATES = new Set([0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]);
@@ -28,7 +30,7 @@ function hasMemberSession(room, userId, token, includeEnded = false) {
   if (participant?.sessionToken === token) return true;
   return includeEnded && room.status === "ended" && room.endedMembers?.[userId] === token;
 }
-const sessionFrom = (req) => req.body?.sessionToken || req.headers?.["x-syncplay-session"] || "";
+const sessionFrom = (req) => req.body?.sessionToken || req.query?.sessionToken || req.headers?.["x-syncplay-session"] || "";
 
 function normalizePlaybackControl(room) {
   const previousControllerId = room.activePlaybackControllerId || room.playbackControllers?.[0] || room.hostId;
@@ -267,19 +269,42 @@ async function saveMessage(roomId, message) {
     if (room) (room.messages ||= []).unshift(message);
   }
 }
-function pruneParticipants(room) {
-  // A missed heartbeat means temporarily disconnected, not departed.
-  room.participants = (room.participants || []).map((participant) => ({
-    ...participant,
-    isHost: participant.id === room.hostId,
-  }));
-  return [];
+function pruneParticipants(room, now = Date.now()) {
+  const departed = [];
+  room.departedMembers ||= {};
+  room.participants = (room.participants || []).flatMap((participant) => {
+    const isHost = participant.id === room.hostId;
+    const lastSeenAgo = now - Number(participant.seenAt || 0);
+    const online = lastSeenAgo <= PRESENCE_OFFLINE_MS;
+    if (!isHost && lastSeenAgo > PRESENCE_GRACE_MS) {
+      departed.push({ ...participant, isHost: false, online: false });
+      room.departedMembers[participant.id] = { ...participant, isHost: false };
+      return [];
+    }
+    return [{ ...participant, isHost, online }];
+  });
+  if (departed.length) {
+    const departedIds = new Set(departed.map((participant) => participant.id));
+    room.playbackControllers = (room.playbackControllers || []).filter((memberId) => !departedIds.has(memberId));
+    room.joinRequests = Object.fromEntries(Object.entries(room.joinRequests || {}).filter(([, memberId]) => !departedIds.has(memberId)));
+    normalizePlaybackControl(room);
+  }
+  return departed;
+}
+function restoreDepartedMember(room, userId, token, now = Date.now()) {
+  const departed = room.departedMembers?.[userId];
+  if (!departed || !token || departed.sessionToken !== token || userId === room.hostId) return null;
+  const participant = { ...departed, isHost: false, online: true, seenAt: now };
+  delete room.departedMembers[userId];
+  room.participants.push(participant);
+  return participant;
 }
 function removeParticipant(room, userId) {
   const departed = room.participants.filter((p) => p.id === userId);
   if (userId === room.hostId) return [];
   room.participants = room.participants.filter((p) => p.id !== userId);
   room.playbackControllers = (room.playbackControllers || []).filter((id) => id !== userId);
+  room.departedMembers && delete room.departedMembers[userId];
   room.participants = room.participants.map((p) => ({ ...p, isHost: p.id === room.hostId }));
   normalizePlaybackControl(room);
   return departed;
@@ -290,7 +315,7 @@ async function announceDepartures(roomId, participants) {
       id: `${Date.now()}-${randomBytes(3).toString("hex")}`,
       kind: "system",
       name: "SyncPlay",
-      text: `${participant.name} left the room`,
+      text: `${participant.name} left the room.`,
       at: Date.now(),
     });
   }
@@ -312,7 +337,7 @@ function json(res, status, data) {
 }
 function publicRoom(room) {
   normalizePlaybackControl(room);
-  const { ownerId, joinRequests, ...visibleRoom } = room;
+  const { ownerId, joinRequests, departedMembers, kickedMembers, ...visibleRoom } = room;
   visibleRoom.participants = (visibleRoom.participants || []).map(({ sessionToken, ...participant }) => participant);
   delete visibleRoom.endedMembers;
   if (visibleRoom.playback) visibleRoom.playback = publicPlayback(visibleRoom.playback);
@@ -394,10 +419,13 @@ export default async function handler(req, res) {
       if (/^[A-Z0-9]{6}$/.test(target)) lockKey = `room:${target}`;
     } else if (
       parts[0] === "rooms" &&
-      (parts[1] === "reconnect" || ["leave", "end", "chat", "playback", "controllers", "heartbeat"].includes(parts[2])) &&
+      (parts[1] === "reconnect" || ["leave", "kick", "end", "chat", "playback", "controllers", "heartbeat"].includes(parts[2])) &&
       method === "POST"
     ) {
       const target = String(parts[1] === "reconnect" ? req.body?.roomId : parts[1] || "").toUpperCase();
+      if (/^[A-Z0-9]{6}$/.test(target)) lockKey = `room:${target}`;
+    } else if (parts[0] === "rooms" && parts[2] === "state" && method === "GET") {
+      const target = String(parts[1] || "").toUpperCase();
       if (/^[A-Z0-9]{6}$/.test(target)) lockKey = `room:${target}`;
     }
     if (lockKey) releaseLock = await acquireLock(lockKey);
@@ -581,21 +609,24 @@ export default async function handler(req, res) {
       if (previousParticipant) {
         previousParticipant.name = guestName;
         previousParticipant.seenAt = Date.now();
+        previousParticipant.online = true;
         await writeRoom(room);
         return json(res, 200, { room: publicRoom(room), userId: previousParticipant.id, sessionToken: previousParticipant.sessionToken, serverNow: Date.now() });
       }
-      pruneParticipants(room);
+      const pruned = pruneParticipants(room);
       const userId = randomBytes(12).toString("hex");
       const memberSessionToken = newSessionToken();
       room.participants.push({
         id: userId,
         name: guestName,
         isHost: false,
+        online: true,
         seenAt: Date.now(),
         sessionToken: memberSessionToken,
       });
       room.joinRequests[joinRequestId] = userId;
       await writeRoom(room);
+      await announceDepartures(target, pruned);
       return json(res, 200, { room: publicRoom(room), userId, sessionToken: memberSessionToken, serverNow: Date.now() });
     }
     if (parts[1] === "reconnect" && method === "POST") {
@@ -624,14 +655,17 @@ export default async function handler(req, res) {
         // Recover legacy rooms using the private owner mapping, not the client role.
         participant.sessionToken ||= newSessionToken();
         participant.seenAt = Date.now();
+        participant.online = true;
         room.hostId = userId;
         room.participants = room.participants.map((person) => ({ ...person, isHost: person.id === userId }));
         await writeRoom(room);
         return json(res, 200, { room: publicRoom(room), userId, sessionToken: participant.sessionToken, serverNow: Date.now() });
       }
+      if (!participant) participant = restoreDepartedMember(room, userId, sessionFrom(req));
       if (!participant) return json(res, 403, { error: "This room session is no longer active. Join as a guest instead." });
       if (!hasMemberSession(room, userId, sessionFrom(req))) return json(res, 403, { error: "Room session validation failed. Please join again." });
       participant.seenAt = Date.now();
+      participant.online = true;
       await writeRoom(room);
       return json(res, 200, { room: publicRoom(room), userId, sessionToken: participant.sessionToken, serverNow: Date.now() });
     }
@@ -708,6 +742,29 @@ export default async function handler(req, res) {
     }
     if (room.status === "ended" && !["state", "end"].includes(parts[2]))
       return json(res, 410, { error: "The host has ended the room.", ended: true });
+    if (parts[2] === "kick" && method === "POST") {
+      const userId = clean(req.body?.userId, 64);
+      const targetUserId = clean(req.body?.targetUserId, 64);
+      if (userId !== room.hostId || !hasMemberSession(room, userId, sessionFrom(req)))
+        return json(res, 403, { error: "Only the host can remove room members." });
+      if (!targetUserId || targetUserId === room.hostId)
+        return json(res, 400, { error: "The host cannot remove themselves." });
+      const target = room.participants.find((participant) => participant.id === targetUserId);
+      if (!target) return json(res, 404, { error: "This member is no longer in the room." });
+      removeParticipant(room, targetUserId);
+      room.joinRequests = Object.fromEntries(Object.entries(room.joinRequests || {}).filter(([, memberId]) => memberId !== targetUserId));
+      room.kickedMembers ||= {};
+      room.kickedMembers[targetUserId] = { sessionToken: target.sessionToken, name: target.name, at: Date.now() };
+      await writeRoom(room);
+      await saveMessage(roomId, {
+        id: `${Date.now()}-${randomBytes(3).toString("hex")}`,
+        kind: "system",
+        name: "SyncPlay",
+        text: `${target.name} was removed from the room by the host.`,
+        at: Date.now(),
+      });
+      return json(res, 200, { ok: true, room: publicRoom(room) });
+    }
     if (parts[2] === "leave" && method === "POST") {
       const userId = String(req.query.userId || req.body?.userId || "");
       if (!room.participants.some((participant) => participant.id === userId))
@@ -746,7 +803,11 @@ export default async function handler(req, res) {
     }
     if (parts[2] === "heartbeat" && method === "POST") {
       const userId = String(req.body?.userId || "");
-      const participant = room.participants.find((x) => x.id === userId);
+      let participant = room.participants.find((x) => x.id === userId);
+      const restored = !participant && restoreDepartedMember(room, userId, sessionFrom(req));
+      participant ||= restored;
+      if (!participant && room.kickedMembers?.[userId]?.sessionToken === sessionFrom(req))
+        return json(res, 403, { error: "You have been removed from the room by the host.", kicked: true });
       if (!participant || !hasMemberSession(room, userId, sessionFrom(req)))
         return json(res, 403, { error: "You are no longer a member of this room. Rejoin to continue." });
       const originalRoster = room.participants
@@ -757,9 +818,10 @@ export default async function handler(req, res) {
         participant.seenAt = Date.now();
         presenceChanged = true;
       }
+      participant.online = true;
       const departed = pruneParticipants(room);
       const rosterChanged = originalRoster !== room.participants.map((participant) => participant.id).join(",");
-      if (presenceChanged || departed.length || rosterChanged) {
+      if (presenceChanged || departed.length || rosterChanged || restored) {
         normalizePlaybackControl(room);
         if (room.activePlaybackControllerId !== room.hostId) {
           const activeController = room.participants.find((person) => person.id === room.activePlaybackControllerId);
@@ -773,8 +835,29 @@ export default async function handler(req, res) {
     }
     if (parts[2] === "state" && method === "GET") {
       const userId = String(req.query.userId || "");
+      const before = (room.participants || []).map((person) => `${person.id}:${person.online}:${person.seenAt}`).join("|");
+      const departed = pruneParticipants(room);
+      let participant = room.participants.find((person) => person.id === userId);
+      let restored = null;
+      if (!participant) {
+        restored = restoreDepartedMember(room, userId, sessionFrom(req));
+        participant = restored;
+      }
+      const after = (room.participants || []).map((person) => `${person.id}:${person.online}:${person.seenAt}`).join("|");
+      if (departed.length || restored || before !== after) {
+        await writeRoom(room);
+        await announceDepartures(roomId, departed);
+      }
+      if (!hasMemberSession(room, userId, sessionFrom(req), true))
+        if (room.kickedMembers?.[userId]?.sessionToken === sessionFrom(req))
+          return json(res, 403, { error: "You have been removed from the room by the host.", kicked: true });
       if (!hasMemberSession(room, userId, sessionFrom(req), true))
         return json(res, room.status === "ended" ? 410 : 403, { error: room.status === "ended" ? "The host has ended the room." : "Join the room to read its state." });
+      if (participant && (Date.now() - Number(participant.seenAt || 0) >= PRESENCE_WRITE_INTERVAL_MS || participant.online === false)) {
+        participant.seenAt = Date.now();
+        participant.online = true;
+        await writeRoom(room);
+      }
       return json(res, 200, { room: publicRoom(room), serverNow: Date.now() });
     }
     if (parts[2] === "chat" && method === "POST") {
