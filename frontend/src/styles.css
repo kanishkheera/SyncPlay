@@ -148,16 +148,35 @@
   .topbar.room-active{position:fixed;top:0;right:0;left:0;z-index:50;height:58px;min-height:58px;}
   main.room-main{position:fixed;top:58px;right:0;bottom:0;left:0;width:100%;height:auto;max-width:none;margin:0;padding:0;overflow:hidden;}
   .room-main>.heading-row,.room-main>.name-row,.room-main>.join-panel,.room-main>.hint{display:none!important;}
-  .room-main>.layout{display:block;height:100%;min-height:0;margin:0;}
-  .room-main .player-card{height:100%;padding:0 0 calc(54px + env(safe-area-inset-bottom));border:0;border-radius:0;}
-  .room-main .mobile-room-bar{position:fixed;right:0;bottom:0;left:0;z-index:35;justify-content:space-evenly;min-height:58px;padding:8px 12px calc(8px + env(safe-area-inset-bottom));}
-  .room-main .mobile-room-bar button{min-width:88px;justify-content:center;}
-  .room-main.mobile-chat-active .mobile-room-bar{display:flex!important;z-index:45;}
-  .room-main.mobile-chat-active .player-card{height:100%;padding:0 0 calc(54px + env(safe-area-inset-bottom));}
-  .room-main.mobile-chat-active .video-wrap{flex:0 0 max(120px,min(32dvh,240px));height:auto;min-height:120px;max-height:none;aspect-ratio:16/9;}
-  .room-main.mobile-chat-active .side.mobile-chat-open{top:calc(58px + 43px + max(120px,min(32dvh,240px)));right:0;bottom:calc(58px + env(safe-area-inset-bottom));left:0;width:100%;height:auto;max-height:none;min-height:0;padding:8px 10px;border:0;border-top:1px solid var(--line);border-radius:16px 16px 0 0;overflow:hidden;}
-  .room-main.mobile-chat-active .side.mobile-chat-open .chat-card{flex:1;min-height:0;height:100%;}
-  .room-main.mobile-chat-active .side.mobile-chat-open .chat-messages{flex:1;min-height:0;overflow-y:auto;}
+  .room-main>.layout{display:grid;height:100%;min-height:0;margin:0;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(170px,32dvh) minmax(0,1fr);gap:0;overflow:hidden;}
+  .room-main .player-card{grid-column:1;grid-row:1;width:100%;height:100%;min-height:0;padding:0;border:0;border-radius:0;overflow:hidden;box-shadow:none;background:#08090d;}
+  .room-main .player-sharing-actions{flex:none;justify-content:space-between;gap:8px;padding:6px 10px;}
+  .room-main .player-sharing-actions .mobile-room-action,.room-main .player-sharing-actions .remove-video-btn{padding:6px 10px;font-size:10px;}
+  .room-main .video-wrap{flex:1;min-height:0;width:100%;height:auto;max-height:none;aspect-ratio:auto;border-radius:0;}
+  .room-main .landscape-search-panel,.room-main .now-playing,.room-main .mobile-room-bar{display:none!important;}
+  .room-main .side,.room-main .side.mobile-open,.room-main .side.mobile-chat-open{position:static;grid-column:1;grid-row:2;display:grid;width:100%;height:100%;min-height:0;max-height:none;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;gap:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;overflow:hidden;transform:none;}
+  .room-main .portrait-shared-content{grid-column:1;grid-row:1;display:flex;min-width:0;min-height:0;flex-direction:column;overflow:hidden;padding:10px 12px;border-top:1px solid var(--line);background:linear-gradient(145deg,#171723,#11111a);}
+  .room-main .portrait-shared-content>.video-search,.room-main .portrait-shared-content>.room-panel,.room-main .portrait-shared-content>.chat-card{display:flex;flex:1;min-width:0;min-height:0;width:100%;height:100%;max-height:none;flex-direction:column;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;overflow:hidden;}
+  .room-main .portrait-shared-content>.video-search{gap:8px;}
+  .room-main .portrait-shared-content .recommendations{flex:1;min-height:0;max-height:none;overflow:hidden;}
+  .room-main .portrait-shared-content .video-results-grid{flex:1;min-height:0;overflow-y:auto;}
+  .room-main .portrait-shared-content .room-panel{display:block;overflow-y:auto;}
+  .room-main .portrait-shared-content .room-panel .room-invite-details{display:none;}
+  .room-main .portrait-shared-content .people{padding-bottom:8px;}
+  .room-main .portrait-shared-content .chat-card{display:flex;}
+  .room-main .portrait-shared-content .chat-messages{flex:1;min-height:0;max-height:none;overflow-y:auto;}
+  .room-main .landscape-feature-tabs{grid-column:1;grid-row:2;position:relative;display:flex;flex-direction:row;align-items:stretch;justify-content:space-around;gap:4px;min-width:0;width:100%;padding:5px 6px calc(5px + env(safe-area-inset-bottom));border:0;border-top:1px solid var(--line);border-radius:0;background:#101019;overflow-x:auto;}
+  .room-main .landscape-feature-tabs button{position:relative;display:flex;flex:1 1 0;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-width:0;min-height:46px;padding:4px 2px;border-radius:7px;background:transparent;color:#c9c1da;font-size:9px;white-space:nowrap;}
+  .room-main .landscape-feature-tabs button svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;}
+  .room-main .landscape-feature-tabs button[aria-label="Search videos"]::after{content:"Search";}
+  .room-main .landscape-feature-tabs button[aria-label="Listeners"]::after{content:"People";}
+  .room-main .landscape-feature-tabs button[aria-label^="Room chat"]::after{content:"Chat";}
+  .room-main .landscape-feature-tabs button[aria-pressed="true"]{background:#302343;color:#e6d8ff;}
+  .room-main .landscape-feature-tabs .landscape-unread-badge{position:absolute;top:0;right:calc(50% - 20px);display:grid;place-items:center;min-width:14px;height:14px;padding:0 3px;border-radius:9px;background:#ef4355;color:#fff;font-size:8px;font-style:normal;font-weight:800;line-height:1;}
+  .room-main .landscape-feature-tabs .landscape-room-code{flex:1.2 1 0;padding:4px 2px;border:0;border-radius:7px;background:#211b30;color:#d9c8ff;font-size:8px;letter-spacing:.2px;}
+  .room-main .landscape-feature-tabs .landscape-room-action{flex:1 1 0;min-width:0;width:auto;padding:4px 3px;border-radius:7px;background:#29213b;color:#d6c1ff;font-size:9px;white-space:nowrap;}
+  .room-main .landscape-feature-tabs .landscape-room-action.leave{background:#311c25;color:#ffb1b1;}
+  .room-main .mobile-side-heading,.room-main .mobile-side-backdrop{display:none!important;}
 }
 @media(orientation:landscape) and (max-height:600px),(orientation:landscape) and (min-width:681px){.room-main .player-sharing-actions{display:none!important}}
 .landscape-feature-tabs .stop-sharing{border:1px solid #ff777744!important;background:#ff777711!important;color:#ffb1b1!important}

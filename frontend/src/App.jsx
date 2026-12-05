@@ -224,9 +224,20 @@ export default function App() {
   const [chatSending, setChatSending] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobilePanelTab, setMobilePanelTab] = useState("search");
+  const [isMobilePortrait, setIsMobilePortrait] = useState(() =>
+    typeof window !== "undefined" &&
+    window.matchMedia("(max-width: 680px) and (orientation: portrait)").matches,
+  );
   const [unreadCount, setUnreadCount] = useState(0);
   const [toast, setToast] = useState("");
   const [playerReady, setPlayerReady] = useState(false);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 680px) and (orientation: portrait)");
+    const updateLayout = () => setIsMobilePortrait(media.matches);
+    updateLayout();
+    media.addEventListener?.("change", updateLayout);
+    return () => media.removeEventListener?.("change", updateLayout);
+  }, []);
   const playerRef = useRef(null);
   const requestedVideoIdRef = useRef("");
   const syncedVideoIdRef = useRef("");
@@ -322,11 +333,11 @@ export default function App() {
     });
     if (incoming.length) {
       const chatVisible = mobilePanelTab === "chat" &&
-        (mobileSidebarOpen || window.matchMedia("(orientation: landscape)").matches);
+        (isMobilePortrait || mobileSidebarOpen || window.matchMedia("(orientation: landscape)").matches);
       if (!chatVisible)
         setUnreadCount((count) => count + incoming.length);
     }
-  }, [messages, room?.id, room?.userId, joinedAt, mobileSidebarOpen, mobilePanelTab]);
+  }, [messages, room?.id, room?.userId, joinedAt, mobileSidebarOpen, mobilePanelTab, isMobilePortrait]);
 
   useEffect(() => {
     if (!room?.id || !room?.userId) return;
@@ -717,10 +728,15 @@ export default function App() {
       notify(error.message);
     }
   };
+  const selectRoomTab = (tab) => {
+    setMobilePanelTab(tab);
+    setMobileSidebarOpen(false);
+    if (tab === "chat") setUnreadCount(0);
+  };
   return (
     <>
       <Header online={online} name={name} roomActive={!!room} />
-      <main className={room ? `room-main${mobileSidebarOpen && mobilePanelTab === "chat" ? " mobile-chat-active" : ""}` : ""}>
+      <main className={room ? `room-main${!isMobilePortrait && mobileSidebarOpen && mobilePanelTab === "chat" ? " mobile-chat-active" : ""}` : ""}>
         <div className="heading-row">
           <div>
             <div className="eyebrow">Your shared listening space</div>
@@ -795,7 +811,7 @@ export default function App() {
                 </div>
               )}
             </div>
-            <div className={`landscape-search-panel${mobilePanelTab === "search" ? " mobile-panel-active" : ""}`}>
+            {!isMobilePortrait && <div className={`landscape-search-panel${mobilePanelTab === "search" ? " mobile-panel-active" : ""}`}>
               <VideoSearch
                 canControl={canControl && playerReady}
                 isHost={isHost}
@@ -805,7 +821,7 @@ export default function App() {
                 userId={room.userId}
                 onPlay={playVideo}
               />
-            </div>
+            </div>}
             <div className="now-playing">
               <div className="track-meta">
                 <div className="track-title">
@@ -872,14 +888,54 @@ export default function App() {
           )}
           <aside className={`side${mobileSidebarOpen ? " mobile-open" : ""}${mobilePanelTab === "chat" ? " mobile-chat-open" : ""}`}>
             <div className="landscape-feature-tabs" aria-label="Room features">
-              <button type="button" aria-label="Search videos" aria-pressed={mobilePanelTab === "search"} onClick={() => setMobilePanelTab("search")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg></button>
-              <button type="button" aria-label="Listeners" aria-pressed={mobilePanelTab === "people"} onClick={() => setMobilePanelTab("people")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19v-1.4a5.5 5.5 0 0 1 11 0V19M16 5.5a3.1 3.1 0 0 1 0 6M17 14a4.5 4.5 0 0 1 3.5 4.4V19"/></svg></button>
-              <button type="button" aria-label={unreadCount ? `Room chat, ${unreadCount} unread messages` : "Room chat"} aria-pressed={mobilePanelTab === "chat"} onClick={() => { setMobilePanelTab("chat"); setUnreadCount(0); }}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg>{unreadCount > 0 && <i className="landscape-unread-badge">{unreadCount > 99 ? "99+" : unreadCount}</i>}</button>
+              <button type="button" aria-label="Search videos" aria-pressed={mobilePanelTab === "search"} onClick={() => selectRoomTab("search")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg></button>
+              <button type="button" aria-label="Listeners" aria-pressed={mobilePanelTab === "people"} onClick={() => selectRoomTab("people")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19v-1.4a5.5 5.5 0 0 1 11 0V19M16 5.5a3.1 3.1 0 0 1 0 6M17 14a4.5 4.5 0 0 1 3.5 4.4V19"/></svg></button>
+              <button type="button" aria-label={unreadCount ? `Room chat, ${unreadCount} unread messages` : "Room chat"} aria-pressed={mobilePanelTab === "chat"} onClick={() => selectRoomTab("chat")}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg>{unreadCount > 0 && <i className="landscape-unread-badge">{unreadCount > 99 ? "99+" : unreadCount}</i>}</button>
               <button type="button" className="landscape-room-code" onClick={copyRoomCode} aria-label="Copy room code">{room?.id}</button>
               <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
               {(canControl || isHost) && state?.videoId && <button type="button" className="landscape-room-action stop-sharing" onClick={removeVideo} aria-label="Stop sharing">Stop</button>}
               <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>Leave</button>
             </div>
+            {isMobilePortrait && (
+              <div className="portrait-shared-content">
+                {mobilePanelTab === "search" && <VideoSearch
+                  canControl={canControl && playerReady}
+                  isHost={isHost}
+                  currentVideoId={state?.videoId}
+                  currentVideoTitle={state?.title}
+                  roomId={room.id}
+                  userId={room.userId}
+                  onPlay={playVideo}
+                />}
+                {mobilePanelTab === "people" && <RoomPanel
+                  room={room?.id}
+                  hostLeft={!!room && !room.hostId}
+                  people={room?.participants || []}
+                  isHost={isHost}
+                  playbackControllers={room?.playbackControllers || []}
+                  onTogglePlaybackAccess={togglePlaybackAccess}
+                  onCopy={copyInvite}
+                  onLeave={leaveRoom}
+                  joinOpen={joinOpen}
+                  setJoinOpen={setJoinOpen}
+                  code={code}
+                  setCode={setCode}
+                  onJoin={() => joinRoom()}
+                  canJoin={!!name.trim()}
+                />}
+                {mobilePanelTab === "chat" && <ChatPanel
+                  messages={messages}
+                  value={chat}
+                  setValue={setChat}
+                  onSend={chatSubmit}
+                  currentName={name.trim()}
+                  currentUserId={room?.userId}
+                  canSend={!!room}
+                  sending={chatSending}
+                  unreadCount={unreadCount}
+                />}
+              </div>
+            )}
             <div className="mobile-side-heading">
               <strong>
                 {mobilePanelTab === "people" ? "Listeners" : "Room chat"}
@@ -891,7 +947,7 @@ export default function App() {
                 ×
               </button>
             </div>
-            <RoomPanel
+            {!isMobilePortrait && <RoomPanel
               room={room?.id}
               hostLeft={!!room && !room.hostId}
               people={room?.participants || []}
@@ -907,8 +963,8 @@ export default function App() {
               onJoin={() => joinRoom()}
               canJoin={!!name.trim()}
               mobileVisible={mobilePanelTab === "people"}
-            />
-            <ChatPanel
+            />}
+            {!isMobilePortrait && <ChatPanel
               messages={messages}
               value={chat}
               setValue={setChat}
@@ -919,7 +975,7 @@ export default function App() {
               sending={chatSending}
               unreadCount={unreadCount}
               mobileVisible={mobilePanelTab === "chat"}
-            />
+            />}
           </aside>
         </section>}
         <p className="hint">
