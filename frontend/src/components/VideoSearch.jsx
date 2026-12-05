@@ -1,17 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { request } from "../lib/api.js";
-import { addSearchHistory, searchHistoryStorageKey } from "../lib/searchHistory.js";
+import { addSearchHistory, searchHistoryProfileId, searchHistoryStorageKey } from "../lib/searchHistory.js";
 
 const CACHE_KEY = "syncplay-video-search-cache-v1";
 const LEGACY_HISTORY_KEY = "syncplay-video-search-history-v1";
-const getHistoryKey = () => {
-  let profileId = localStorage.getItem("syncplay-search-profile-id");
-  if (!profileId) {
-    profileId = globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-    try { localStorage.setItem("syncplay-search-profile-id", profileId); } catch { /* Storage unavailable. */ }
-  }
-  return searchHistoryStorageKey(profileId);
-};
+const getHistoryKey = () => searchHistoryStorageKey(searchHistoryProfileId());
 const readSearchHistory = () => {
   const key = getHistoryKey();
   const current = readStorage(key, null);
@@ -38,6 +31,12 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
   const [searchHistory, setSearchHistory] = useState(readSearchHistory);
   const modeRef = useRef(null);
   const requestId = useRef(0);
+
+  useEffect(() => {
+    const resetHistory = () => setSearchHistory([]);
+    window.addEventListener("syncplay-reset-search-history", resetHistory);
+    return () => window.removeEventListener("syncplay-reset-search-history", resetHistory);
+  }, []);
 
   const loadPage = async ({ mode, pageToken = "", append = false }) => {
     const id = ++requestId.current;

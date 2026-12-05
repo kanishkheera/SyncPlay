@@ -35,7 +35,7 @@ export function RoomPanel({
           <span className="room-code">{room || "------"}</span>
           <button className="copy-btn" onClick={onCopy}>Copy invite</button>
         </div>
-        {room && <button className="leave-room-btn" onClick={onLeave}>{exitLabel || (isHost ? "End Room" : "Leave room")}</button>}
+        {room && <button className="leave-room-btn" onClick={onLeave}>{exitLabel || (isHost ? "End" : "Leave")}</button>}
         {joinOpen && (
           <div className="join-panel">
             <input value={code} onChange={(event) => setCode(event.target.value.toUpperCase())} placeholder="Enter room code" maxLength="12" />

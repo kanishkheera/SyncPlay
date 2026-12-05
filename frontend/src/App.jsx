@@ -6,6 +6,7 @@ import VideoSearch from "./components/VideoSearch.jsx";
 import { request } from "./lib/api.js";
 import { planPlaybackSync, PLAYER_STATE } from "./lib/playbackSync.js";
 import { getPlaybackClientId, nextPlaybackClientSequence } from "./lib/playbackClient.js";
+import { clearSearchHistory } from "./lib/searchHistory.js";
 
 function getOrCreateOwnerId() {
   const existing = localStorage.getItem("syncplay-owner-id");
@@ -590,7 +591,7 @@ export default function App() {
       ? { ...current, playback }
       : current);
   };
-  const sendPlaybackAction = async (action, patch) => {
+  const sendPlaybackAction = async (action, patch, conflictRetries = 0) => {
     const activeRoom = roomRef.current;
     if (!activeRoom || !canControlRef.current) return;
     const current = activeRoom.playback || {};
@@ -617,6 +618,28 @@ export default function App() {
     } catch (error) {
       if (error.data?.playback)
         applyPlaybackResponse({ playback: error.data.playback, serverNow: error.data.serverNow }, activeRoom.id);
+      if (
+        action === "select" &&
+        conflictRetries < 1 &&
+        error.status === 409 &&
+        error.data?.playback &&
+        error.data.playback.sessionId === current.sessionId &&
+        roomRef.current?.id === activeRoom.id &&
+        canControlRef.current
+      ) {
+        const latest = roomRef.current.playback || {};
+        pendingLocalActionRef.current = {
+          baseRevision: latest.revision || 0,
+          sessionId: patch.sessionId,
+          startedAt: Date.now(),
+        };
+        pendingSelectionRef.current = {
+          sessionId: patch.sessionId,
+          baseRevision: latest.revision || 0,
+          startedAt: Date.now(),
+        };
+        return sendPlaybackAction(action, patch, conflictRetries + 1);
+      }
       if (error.status && error.status < 500) pendingLocalActionRef.current = null;
       console.warn("[SyncPlay] Playback command failed", {
         roomId: activeRoom.id,
@@ -914,6 +937,7 @@ export default function App() {
     setRoomBusy(true);
     try {
       const data = await enter("create", {});
+      clearSearchHistory();
       setRoom({ ...data.room, userId: data.userId });
       notify(`Room created: ${data.room.id}`);
     } catch (error) {
@@ -1302,7 +1326,7 @@ export default function App() {
               <div className={`player-sharing-actions${canControl && state?.videoId ? " has-stop-sharing" : ""}`}>
                 <button className="mobile-room-action invite" onClick={copyInvite}>Invite</button>
                 {canControl && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
-                <button className="mobile-room-action leave" onClick={leaveRoom}>{isHost ? "End Room" : "Leave Room"}</button>
+                <button className="mobile-room-action leave" onClick={leaveRoom}>{isHost ? "End" : "Leave"}</button>
               </div>
             )}
             <div className="video-wrap">
@@ -1407,7 +1431,7 @@ export default function App() {
               <button type="button" className="landscape-room-code" onClick={copyRoomCode} aria-label="Copy room code">{room?.id}</button>
               <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
               {canControl && state?.videoId && <button type="button" className="landscape-room-action stop-sharing" onClick={removeVideo} aria-label="Stop sharing">Stop</button>}
-              <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>{isHost ? "End Room" : "Leave"}</button>
+              <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>{isHost ? "End" : "Leave"}</button>
             </div>
             {isMobilePortrait && (
               <div className="portrait-shared-content">
@@ -1428,7 +1452,7 @@ export default function App() {
                   hostLeft={!!room && !room.hostId}
                   people={uniqueParticipants}
                   isHost={isHost}
-                  exitLabel={isHost ? "End Room" : "Leave room"}
+                  exitLabel={isHost ? "End" : "Leave"}
                   activePlaybackControllerId={activeControllerId}
                   playbackControllers={room?.playbackControllers || []}
                   onSetPlaybackController={setPlaybackController}
@@ -1471,7 +1495,7 @@ export default function App() {
               hostLeft={!!room && !room.hostId}
               people={uniqueParticipants}
               isHost={isHost}
-              exitLabel={isHost ? "End Room" : "Leave room"}
+              exitLabel={isHost ? "End" : "Leave"}
               activePlaybackControllerId={activeControllerId}
               playbackControllers={room?.playbackControllers || []}
               onSetPlaybackController={setPlaybackController}
@@ -1512,7 +1536,7 @@ export default function App() {
             <p>Reconnect to room {reconnectPrompt.roomId} with your existing {reconnectPrompt.isHost === null ? "member" : reconnectPrompt.isHost ? "Host" : "Guest"} session?</p>
             <div className="room-dialog-actions">
               <button className="btn primary" onClick={rejoinPendingRoom} disabled={roomBusy}>{roomBusy ? "Reconnecting…" : "Rejoin Room"}</button>
-              <button className="btn" onClick={leavePendingRoom} disabled={roomBusy}>Leave Room</button>
+              <button className="btn" onClick={leavePendingRoom} disabled={roomBusy}>Leave</button>
             </div>
           </section>
         </div>
@@ -1536,7 +1560,7 @@ export default function App() {
             <p>Ending this room will disconnect all participants and permanently close this room.</p>
             <div className="room-dialog-actions">
               <button className="btn" onClick={() => { setEndConfirmationOpen(false); setEndTarget(null); }} disabled={roomBusy}>Cancel</button>
-              <button className="btn end-room-confirm" onClick={confirmEndRoom} disabled={roomBusy}>{roomBusy ? "Ending…" : "End Room"}</button>
+              <button className="btn end-room-confirm" onClick={confirmEndRoom} disabled={roomBusy}>{roomBusy ? "Ending…" : "End"}</button>
             </div>
           </section>
         </div>
