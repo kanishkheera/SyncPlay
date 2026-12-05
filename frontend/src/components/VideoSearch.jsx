@@ -11,7 +11,7 @@ const writeStorage = (key, value) => {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Storage unavailable or full. */ }
 };
 
-export default function VideoSearch({ canControl, isHost, currentVideoId, currentVideoTitle, roomId, userId, onPlay }) {
+export default function VideoSearch({ canControl, playerReady = true, isHost, currentVideoId, currentVideoTitle, roomId, userId, onPlay }) {
   const [query, setQuery] = useState("");
   const [videos, setVideos] = useState([]);
   const [nextPageToken, setNextPageToken] = useState("");
@@ -166,7 +166,8 @@ export default function VideoSearch({ canControl, isHost, currentVideoId, curren
                 className="video-result"
                 key={video.videoId}
                 onClick={() => onPlay(video)}
-                disabled={!canControl || loading}
+                disabled={!canControl || !playerReady || loading}
+                title={!playerReady ? "The video player is still connecting" : undefined}
               >
                 <span className="thumbnail-wrap">
                   <img src={video.thumbnail} alt="" loading="lazy" />

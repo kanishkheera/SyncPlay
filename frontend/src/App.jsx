@@ -5,6 +5,7 @@ import { RoomPanel } from "./components/RoomPanel.jsx";
 import VideoSearch from "./components/VideoSearch.jsx";
 import { request } from "./lib/api.js";
 import { planPlaybackSync, PLAYER_STATE } from "./lib/playbackSync.js";
+import { getPlaybackClientId, nextPlaybackClientSequence } from "./lib/playbackClient.js";
 
 function getOrCreateOwnerId() {
   const existing = localStorage.getItem("syncplay-owner-id");
@@ -216,29 +217,34 @@ function useRoom() {
     const activeRoom = roomRef.current;
     if (!activeRoom) throw new Error("Join a room before controlling playback.");
     const actorStorageKey = `syncplay-playback-actor-${activeRoom.id}`;
-    let clientId = sessionStorage.getItem(actorStorageKey);
-    if (!clientId) {
-      clientId = globalThis.crypto?.randomUUID?.().replace(/-/g, "") ||
-        `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`;
-      sessionStorage.setItem(actorStorageKey, clientId);
-    }
-    const sequenceKey = `syncplay-playback-sequence-${activeRoom.id}-${clientId}`;
-    const clientSequence = Number(sessionStorage.getItem(sequenceKey) || 0) + 1;
-    sessionStorage.setItem(sequenceKey, String(clientSequence));
+    let clientId = getPlaybackClientId(sessionStorage, actorStorageKey);
     const currentPlayback = activeRoom.playback || {};
-    const result = await request(`rooms/${activeRoom.id}/playback`, {
-      method: "POST",
-      body: JSON.stringify({
-        userId: activeRoom.userId,
-        clientId,
-        clientSequence,
-        baseRevision: currentPlayback.revision || 0,
-        baseSessionVersion: currentPlayback.sessionVersion || 0,
-        sessionId: currentPlayback.sessionId || "",
-        ...patch,
-      }),
-    });
-    return result;
+    const submit = () => {
+      const sequenceKey = `syncplay-playback-sequence-${activeRoom.id}-${clientId}`;
+      const clientSequence = nextPlaybackClientSequence(sessionStorage, sequenceKey);
+      return request(`rooms/${activeRoom.id}/playback`, {
+        method: "POST",
+        body: JSON.stringify({
+          userId: activeRoom.userId,
+          baseRevision: currentPlayback.revision || 0,
+          baseSessionVersion: currentPlayback.sessionVersion || 0,
+          sessionId: currentPlayback.sessionId || "",
+          ...patch,
+          clientId,
+          clientSequence,
+        }),
+      });
+    };
+    try {
+      return await submit();
+    } catch (error) {
+      if (error.data?.error !== "Invalid playback client identity.") throw error;
+      clientId = getPlaybackClientId({
+        getItem: () => null,
+        setItem: (_key, value) => sessionStorage.setItem(actorStorageKey, value),
+      }, actorStorageKey);
+      return submit();
+    }
   };
   const leave = async () => {
     const activeRoom = roomRef.current;
@@ -787,8 +793,10 @@ export default function App() {
 
   const playVideo = async (video) => {
     const videoId = video.videoId;
-    if (!canControl || !playerReady)
+    if (!canControl)
       return notify("Ask the host for playback access.");
+    if (!playerReady)
+      return notify("The video player is still connecting. Try again in a moment.");
     const currentPlayback = roomRef.current?.playback || {};
     const sessionId = globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
     pendingSelectionRef.current = {
@@ -814,7 +822,7 @@ export default function App() {
     if (!result) syncPlaybackRef.current?.();
   };
   const removeVideo = async () => {
-    if (!(canControl || isHost) || !room) return false;
+    if (!canControl || !room || !state?.videoId) return false;
     const result = await sendPlaybackAction("stop", {
       videoId: null,
       title: "Nothing playing yet",
@@ -946,9 +954,9 @@ export default function App() {
         {room && <section className="layout">
           <div className="card player-card">
             {room && (
-              <div className={`player-sharing-actions${(canControl || isHost) && state?.videoId ? " has-stop-sharing" : ""}`}>
+              <div className={`player-sharing-actions${canControl && state?.videoId ? " has-stop-sharing" : ""}`}>
                 <button className="mobile-room-action invite" onClick={copyInvite}>Invite</button>
-                {(canControl || isHost) && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
+                {canControl && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
                 <button className="mobile-room-action leave" onClick={leaveRoom}>Leave</button>
               </div>
             )}
@@ -966,7 +974,8 @@ export default function App() {
             </div>
             {!isMobilePortrait && <div className={`landscape-search-panel${mobilePanelTab === "search" ? " mobile-panel-active" : ""}`}>
               <VideoSearch
-                canControl={canControl && playerReady}
+                canControl={canControl}
+                playerReady={playerReady}
                 isHost={isHost}
                 currentVideoId={state?.videoId}
                 currentVideoTitle={state?.title}
@@ -1046,13 +1055,14 @@ export default function App() {
               <button type="button" aria-label={unreadCount ? `Room chat, ${unreadCount} unread messages` : "Room chat"} aria-pressed={mobilePanelTab === "chat"} onClick={() => selectRoomTab("chat")}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg>{unreadCount > 0 && <i className="landscape-unread-badge">{unreadCount > 99 ? "99+" : unreadCount}</i>}</button>
               <button type="button" className="landscape-room-code" onClick={copyRoomCode} aria-label="Copy room code">{room?.id}</button>
               <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
-              {(canControl || isHost) && state?.videoId && <button type="button" className="landscape-room-action stop-sharing" onClick={removeVideo} aria-label="Stop sharing">Stop</button>}
+              {canControl && state?.videoId && <button type="button" className="landscape-room-action stop-sharing" onClick={removeVideo} aria-label="Stop sharing">Stop</button>}
               <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>Leave</button>
             </div>
             {isMobilePortrait && (
               <div className="portrait-shared-content">
                 {mobilePanelTab === "search" && <VideoSearch
-                  canControl={canControl && playerReady}
+                  canControl={canControl}
+                  playerReady={playerReady}
                   isHost={isHost}
                   currentVideoId={state?.videoId}
                   currentVideoTitle={state?.title}
