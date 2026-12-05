@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 function formatMessageTime(value) {
   if (!value) return "";
@@ -21,6 +21,8 @@ export default function ChatPanel({
   mobileVisible = true,
 }) {
   const endRef = useRef(null);
+  const inputRef = useRef(null);
+  const [replyTo, setReplyTo] = useState(null);
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages.length]);
@@ -65,7 +67,9 @@ export default function ChatPanel({
                     {formatMessageTime(message.at)}
                   </time>
                 </div>
+                {message.replyTo?.text && <div className="chat-reply-quote"><b>{message.replyTo.name}</b><span>{message.replyTo.text}</span></div>}
                 <p>{message.text}</p>
+                <button type="button" className="chat-reply-button" onClick={() => { setReplyTo({ id: message.id, name: message.name, text: message.text }); inputRef.current?.focus(); }}>Reply</button>
               </article>
             );
           })
@@ -78,14 +82,16 @@ export default function ChatPanel({
         )}
         <div ref={endRef} />
       </div>
-      <form className="chat-form" onSubmit={onSend}>
+      {replyTo && <div className="chat-replying"><span>Replying to <b>{replyTo.name}</b>: {replyTo.text}</span><button type="button" aria-label="Cancel reply" onClick={() => setReplyTo(null)}>×</button></div>}
+      <form className="chat-form" onSubmit={(event) => { const selectedReply = replyTo; setReplyTo(null); onSend(event, selectedReply); requestAnimationFrame(() => inputRef.current?.focus()); }}>
         <input
+          ref={inputRef}
           value={value}
           onChange={(event) => setValue(event.target.value)}
           placeholder={canSend ? "Write a message…" : "Join a room to chat"}
           maxLength="240"
           autoComplete="off"
-          disabled={!canSend || sending}
+          disabled={!canSend}
           aria-label="Chat message"
         />
         <button aria-label={sending ? 'Sending message' : 'Send message'} disabled={!canSend || sending || !value.trim()}>

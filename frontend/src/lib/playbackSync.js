@@ -7,7 +7,9 @@ export const PLAYER_STATE = Object.freeze({
   CUED: 5,
 });
 
-export const DRIFT_CORRECTION_THRESHOLD_SECONDS = 2.25;
+// Small timing differences are common in YouTube's iframe clock. Hard seeks
+// at ~2 seconds are visibly jarring, so only correct larger, sustained drift.
+export const DRIFT_CORRECTION_THRESHOLD_SECONDS = 3.5;
 export const DRIFT_CORRECTION_COOLDOWN_MS = 4000;
 
 export function playbackPositionAt(playback, serverNow) {

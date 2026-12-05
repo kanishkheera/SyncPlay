@@ -300,13 +300,14 @@ function useRoom() {
     }
   };
 
-  const send = async (text) => {
+  const send = async (text, replyTo = null) => {
     const result = await request(`rooms/${room.id}/chat`, {
       method: "POST",
       body: JSON.stringify({
         userId: localStorage.getItem(`syncplay-user-${room.id}`),
         sessionToken: localStorage.getItem(`syncplay-session-${room.id}`) || "",
         text,
+        replyTo,
       }),
     });
     if (result.message)
@@ -824,6 +825,22 @@ export default function App() {
         currentTime: player.getCurrentTime?.() || 0,
         playbackRate: Number(player.getPlaybackRate?.()) || 1,
       };
+      const recentSample = playerSampleRef.current;
+      if (recentSample && recentSample.sessionId === playback.sessionId) {
+        const elapsed = (Date.now() - recentSample.at) / 1000;
+        const expectedAdvance = elapsed * recentSample.playbackRate;
+        const actualAdvance = local.currentTime - recentSample.time;
+        if (elapsed < 1.5 && Math.abs(actualAdvance - expectedAdvance) > 2.5) {
+          // A recent discontinuity is likely a user seek. Let the seek
+          // observer publish it before drift correction can pull it backward.
+          pendingLocalActionRef.current = {
+            baseRevision: playback.revision || 0,
+            sessionId: playback.sessionId,
+            startedAt: Date.now(),
+          };
+          return;
+        }
+      }
       if (local.videoId === playback.videoId && local.sessionId === playback.sessionId)
         lastLoadCommandRef.current = null;
       const commands = planPlaybackSync({
@@ -916,8 +933,18 @@ export default function App() {
           now - lastDriftCorrectionAtRef.current > 1200) {
         const expectedAdvance = (now - sample.at) / 1000 * sample.playbackRate;
         const actualAdvance = currentTime - sample.time;
-        if (Math.abs(actualAdvance - expectedAdvance) > 1.25) {
+        // YouTube reports currentTime in coarse steps. Ignore normal clock
+        // quantization and minor buffering jitter instead of broadcasting it
+        // as a seek for every listener.
+        if (Math.abs(actualAdvance - expectedAdvance) > 2.5) {
           lastDriftCorrectionAtRef.current = now;
+          // The next sync tick can run before the seek request returns. Hold
+          // off on correcting against the old room position during that gap.
+          pendingLocalActionRef.current = {
+            baseRevision: playback.revision || 0,
+            sessionId: playback.sessionId,
+            startedAt: now,
+          };
           playbackActionRef.current?.("seek", {
             videoId: playback.videoId,
             sessionId: playback.sessionId,
@@ -1150,14 +1177,15 @@ export default function App() {
     });
     return !!result;
   };
-  const chatSubmit = async (event) => {
+  const chatSubmit = async (event, replyTo = null) => {
     event.preventDefault();
     if (!room) return notify("Join a room to chat.");
     if (!chat.trim() || chatSending) return;
+    const messageText = chat.trim();
+    setChat("");
     setChatSending(true);
     try {
-      await send(chat.trim());
-      setChat("");
+      await send(messageText, replyTo);
     } catch (error) {
       notify(error.message);
     } finally {
