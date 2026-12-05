@@ -4,9 +4,10 @@ import ChatPanel from "./components/ChatPanel.jsx";
 import { RoomPanel } from "./components/RoomPanel.jsx";
 import VideoSearch from "./components/VideoSearch.jsx";
 import { request } from "./lib/api.js";
-import { planPlaybackSync, PLAYER_STATE } from "./lib/playbackSync.js";
+import { isSeekDiscontinuity, observePlaybackDrift, planPlaybackSync, PLAYER_STATE } from "./lib/playbackSync.js";
 import { getPlaybackClientId, nextPlaybackClientSequence } from "./lib/playbackClient.js";
 import { clearSearchHistory } from "./lib/searchHistory.js";
+import { updateServerClockEstimate } from "./lib/serverClock.js";
 
 function getOrCreateOwnerId() {
   const existing = localStorage.getItem("syncplay-owner-id");
@@ -31,6 +32,7 @@ function useRoom() {
   const refreshSequence = useRef(0);
   const refreshInFlight = useRef(false);
   const serverClockOffset = useRef(0);
+  const serverClockSamples = useRef([]);
   const roomRef = useRef(room);
   roomRef.current = room;
   const discardInvalidRoomSession = (roomId) => {
@@ -76,8 +78,15 @@ function useRoom() {
         setRoom(roomRef.current);
         return;
       }
-      if (Number.isFinite(data.serverNow))
-        serverClockOffset.current = data.serverNow - (requestStartedAt + receivedAt) / 2;
+      if (Number.isFinite(data.serverNow)) {
+        const estimate = updateServerClockEstimate(serverClockSamples.current, {
+          startedAt: requestStartedAt,
+          receivedAt,
+          serverNow: data.serverNow,
+        });
+        serverClockSamples.current = estimate.samples;
+        serverClockOffset.current = estimate.offset;
+      }
       setRoom((current) => {
         if (current?.id !== activeRoom.id) return current;
         const currentRevision = current.playback?.revision || 0;
@@ -220,9 +229,11 @@ function useRoom() {
     });
     localStorage.setItem(`syncplay-user-${data.room.id}`, data.userId);
     if (data.sessionToken) localStorage.setItem(`syncplay-session-${data.room.id}`, data.sessionToken);
+    const stateRequestStartedAt = Date.now();
     const authoritative = await request(`rooms/${data.room.id}/state?userId=${encodeURIComponent(data.userId)}`, {
       headers: { "x-syncplay-session": data.sessionToken || "" },
     });
+    const stateResponseReceivedAt = Date.now();
     if (authoritative.room.status === "ended") {
       localStorage.removeItem(`syncplay-user-${data.room.id}`);
       localStorage.removeItem(`syncplay-session-${data.room.id}`);
@@ -238,7 +249,15 @@ function useRoom() {
     }
     refreshSequence.current += 1;
     const enteredRoom = { ...authoritative.room, userId: data.userId };
-    if (Number.isFinite(authoritative.serverNow)) serverClockOffset.current = authoritative.serverNow - Date.now();
+    if (Number.isFinite(authoritative.serverNow)) {
+      const estimate = updateServerClockEstimate(serverClockSamples.current, {
+        startedAt: stateRequestStartedAt,
+        receivedAt: stateResponseReceivedAt,
+        serverNow: authoritative.serverNow,
+      });
+      serverClockSamples.current = estimate.samples;
+      serverClockOffset.current = estimate.offset;
+    }
     roomRef.current = enteredRoom;
     setRoom(enteredRoom);
     setMessages([]);
@@ -277,9 +296,11 @@ function useRoom() {
         }),
       });
       if (data.sessionToken) localStorage.setItem(`syncplay-session-${data.room.id}`, data.sessionToken);
+      const stateRequestStartedAt = Date.now();
       const authoritative = await request(`rooms/${data.room.id}/state?userId=${encodeURIComponent(data.userId)}`, {
         headers: { "x-syncplay-session": data.sessionToken || "" },
       });
+      const stateResponseReceivedAt = Date.now();
       if (authoritative.room.status === "ended") {
         localStorage.removeItem(`syncplay-user-${data.room.id}`);
         localStorage.removeItem(`syncplay-session-${data.room.id}`);
@@ -292,7 +313,15 @@ function useRoom() {
       setMessages([]);
       cursor.current = "";
       setJoinedAt(Date.now());
-      if (Number.isFinite(authoritative.serverNow)) serverClockOffset.current = authoritative.serverNow - Date.now();
+      if (Number.isFinite(authoritative.serverNow)) {
+        const estimate = updateServerClockEstimate(serverClockSamples.current, {
+          startedAt: stateRequestStartedAt,
+          receivedAt: stateResponseReceivedAt,
+          serverNow: authoritative.serverNow,
+        });
+        serverClockSamples.current = estimate.samples;
+        serverClockOffset.current = estimate.offset;
+      }
       history.replaceState({}, "", `?room=${data.room.id}`);
       return data;
     } finally {
@@ -481,6 +510,7 @@ export default function App() {
   const suppressPlayerEventRef = useRef(null);
   const lastAutoplayNoticeAtRef = useRef(0);
   const lastDriftCorrectionAtRef = useRef(0);
+  const driftCandidateRef = useRef(null);
   const playerSampleRef = useRef(null);
   const playbackActionRef = useRef(null);
   const syncPlaybackRef = useRef(null);
@@ -830,7 +860,7 @@ export default function App() {
         const elapsed = (Date.now() - recentSample.at) / 1000;
         const expectedAdvance = elapsed * recentSample.playbackRate;
         const actualAdvance = local.currentTime - recentSample.time;
-        if (elapsed < 1.5 && Math.abs(actualAdvance - expectedAdvance) > 2.5) {
+        if (elapsed < 1.5 && isSeekDiscontinuity(actualAdvance, expectedAdvance)) {
           // A recent discontinuity is likely a user seek. Let the seek
           // observer publish it before drift correction can pull it backward.
           pendingLocalActionRef.current = {
@@ -843,11 +873,26 @@ export default function App() {
       }
       if (local.videoId === playback.videoId && local.sessionId === playback.sessionId)
         lastLoadCommandRef.current = null;
+      const syncNow = Date.now();
+      const driftObservation = observePlaybackDrift({
+        playback,
+        local,
+        serverNow: syncNow + serverClockOffset.current,
+        now: syncNow,
+        candidate: driftCandidateRef.current,
+        // The active controller is the source timeline. It must never seek
+        // itself to chase its own periodically sampled server clock.
+        canCorrect: !canControlRef.current,
+      });
+      driftCandidateRef.current = driftObservation.candidate;
       const commands = planPlaybackSync({
         playback,
         local,
-        serverNow: Date.now() + serverClockOffset.current,
+        serverNow: syncNow + serverClockOffset.current,
+        now: syncNow,
         lastDriftCorrectionAt: lastDriftCorrectionAtRef.current,
+        driftCorrectionConfirmed: driftObservation.confirmed,
+        canCorrectDrift: !canControlRef.current,
       });
       for (const command of commands) {
         if (command.type === "stop") {
@@ -889,6 +934,7 @@ export default function App() {
           player.pauseVideo?.();
         } else if (command.type === "seek") {
           lastDriftCorrectionAtRef.current = Date.now();
+          driftCandidateRef.current = null;
           playerSampleRef.current = null;
           player.seekTo?.(command.seconds, true);
         } else if (command.type === "rate") {
@@ -933,10 +979,10 @@ export default function App() {
           now - lastDriftCorrectionAtRef.current > 1200) {
         const expectedAdvance = (now - sample.at) / 1000 * sample.playbackRate;
         const actualAdvance = currentTime - sample.time;
-        // YouTube reports currentTime in coarse steps. Ignore normal clock
-        // quantization and minor buffering jitter instead of broadcasting it
-        // as a seek for every listener.
-        if (Math.abs(actualAdvance - expectedAdvance) > 2.5) {
+        // A stalled player falls behind without moving its playhead backward.
+        // Only publish clear forward jumps or a real backward discontinuity;
+        // otherwise local buffering would rewind the authoritative timeline.
+        if (isSeekDiscontinuity(actualAdvance, expectedAdvance)) {
           lastDriftCorrectionAtRef.current = now;
           // The next sync tick can run before the seek request returns. Hold
           // off on correcting against the old room position during that gap.

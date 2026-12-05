@@ -7,10 +7,17 @@ export const PLAYER_STATE = Object.freeze({
   CUED: 5,
 });
 
-// YouTube's iframe clock and network polling both have visible jitter. Keep
-// normal playback smooth and reserve hard seeks for clearly sustained drift.
-export const DRIFT_CORRECTION_THRESHOLD_SECONDS = 6;
-export const DRIFT_CORRECTION_COOLDOWN_MS = 10000;
+export const DRIFT_CORRECTION_THRESHOLD_SECONDS = 2.25;
+export const DRIFT_CORRECTION_COOLDOWN_MS = 4000;
+export const DRIFT_CONFIRMATION_MS = 2000;
+export const SEEK_DISCONTINUITY_SECONDS = 2.5;
+
+/** Distinguish an actual seek from a playback stall that merely fell behind. */
+export function isSeekDiscontinuity(actualAdvance, expectedAdvance) {
+  const unexpectedForwardJump = actualAdvance - expectedAdvance > SEEK_DISCONTINUITY_SECONDS;
+  const actualBackwardJump = actualAdvance < -1.25;
+  return unexpectedForwardJump || actualBackwardJump;
+}
 
 export function playbackPositionAt(playback, serverNow) {
   if (!playback?.videoId) return 0;
@@ -20,12 +27,46 @@ export function playbackPositionAt(playback, serverNow) {
   return Math.max(0, Number(playback.time) || 0) + elapsed * (Number(playback.playbackRate) || 1);
 }
 
+export function observePlaybackDrift({
+  playback,
+  local,
+  serverNow,
+  now,
+  candidate = null,
+  canCorrect = true,
+}) {
+  if (!canCorrect || ![PLAYER_STATE.PLAYING, PLAYER_STATE.PAUSED, PLAYER_STATE.CUED].includes(local.playerState)) {
+    return { candidate: null, confirmed: false };
+  }
+
+  const drift = playbackPositionAt(playback, serverNow) - (Number(local.currentTime) || 0);
+  if (Math.abs(drift) < DRIFT_CORRECTION_THRESHOLD_SECONDS) {
+    return { candidate: null, confirmed: false };
+  }
+
+  const direction = Math.sign(drift);
+  const sameObservation = candidate?.revision === playback.revision &&
+    candidate?.sessionId === playback.sessionId &&
+    candidate?.direction === direction &&
+    now - candidate.lastObservedAt <= 1500;
+  const nextCandidate = sameObservation
+    ? { ...candidate, lastObservedAt: now }
+    : { revision: playback.revision, sessionId: playback.sessionId, direction, startedAt: now, lastObservedAt: now };
+
+  return {
+    candidate: nextCandidate,
+    confirmed: sameObservation && now - nextCandidate.startedAt >= DRIFT_CONFIRMATION_MS,
+  };
+}
+
 export function planPlaybackSync({
   playback,
   local,
   serverNow,
   now = Date.now(),
   lastDriftCorrectionAt = 0,
+  driftCorrectionConfirmed = false,
+  canCorrectDrift = true,
 }) {
   const commands = [];
   if (!playback?.videoId) {
@@ -69,6 +110,7 @@ export function planPlaybackSync({
   if ([PLAYER_STATE.PLAYING, PLAYER_STATE.PAUSED, PLAYER_STATE.CUED].includes(local.playerState)) {
     const drift = targetTime - (Number(local.currentTime) || 0);
     if (
+      canCorrectDrift && driftCorrectionConfirmed &&
       Math.abs(drift) >= DRIFT_CORRECTION_THRESHOLD_SECONDS &&
       now - lastDriftCorrectionAt >= DRIFT_CORRECTION_COOLDOWN_MS
     ) commands.push({ type: "seek", seconds: targetTime });
