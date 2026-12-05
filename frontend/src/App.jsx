@@ -4,6 +4,7 @@ import ChatPanel from "./components/ChatPanel.jsx";
 import { RoomPanel } from "./components/RoomPanel.jsx";
 import VideoSearch from "./components/VideoSearch.jsx";
 import { request } from "./lib/api.js";
+import { planPlaybackSync, PLAYER_STATE } from "./lib/playbackSync.js";
 
 function getOrCreateOwnerId() {
   const existing = localStorage.getItem("syncplay-owner-id");
@@ -25,28 +26,48 @@ function useRoom() {
   const [online, setOnline] = useState(false);
   const cursor = useRef("");
   const refreshSequence = useRef(0);
+  const refreshInFlight = useRef(false);
+  const serverClockOffset = useRef(0);
   const roomRef = useRef(room);
   roomRef.current = room;
 
   const refresh = useCallback(async () => {
+    if (document.hidden) return;
+    if (refreshInFlight.current) return;
     try {
       if (!roomRef.current) {
         setOnline(true);
         return;
       }
+      refreshInFlight.current = true;
       const activeRoom = roomRef.current;
       const requestId = ++refreshSequence.current;
+      const requestStartedAt = Date.now();
       const uid = localStorage.getItem(`syncplay-user-${activeRoom.id}`) || "";
       const data = await request(`rooms/${activeRoom.id}/state?userId=${uid}`);
+      const receivedAt = Date.now();
       if (
         requestId !== refreshSequence.current ||
         roomRef.current?.id !== activeRoom.id
       )
         return;
       setOnline(true);
-      setRoom({ ...data.room, userId: uid });
+      if (Number.isFinite(data.serverNow))
+        serverClockOffset.current = data.serverNow - (requestStartedAt + receivedAt) / 2;
+      setRoom((current) => {
+        if (current?.id !== activeRoom.id) return current;
+        const currentRevision = current.playback?.revision || 0;
+        const incomingRevision = data.room.playback?.revision || 0;
+        return {
+          ...data.room,
+          userId: uid,
+          playback: incomingRevision < currentRevision ? current.playback : data.room.playback,
+        };
+      });
     } catch {
       setOnline(false);
+    } finally {
+      refreshInFlight.current = false;
     }
   }, []);
 
@@ -74,7 +95,7 @@ function useRoom() {
 
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 5000);
+    const timer = setInterval(refresh, room?.playback?.videoId ? 1000 : 5000);
     const refreshWhenVisible = () => {
       if (!document.hidden) refresh();
     };
@@ -83,7 +104,37 @@ function useRoom() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [refresh]);
+  }, [refresh, !!room?.playback?.videoId]);
+  useEffect(() => {
+    if (!room?.id || !room?.userId) return undefined;
+    let active = true;
+    let heartbeatInFlight = false;
+    const heartbeat = async () => {
+      if (heartbeatInFlight) return;
+      heartbeatInFlight = true;
+      try {
+        await request(`rooms/${room.id}/heartbeat`, {
+          method: "POST",
+          body: JSON.stringify({ userId: room.userId }),
+        });
+      } catch (error) {
+        if (active && error.status === 403) setOnline(false);
+      } finally {
+        heartbeatInFlight = false;
+      }
+    };
+    heartbeat();
+    const timer = setInterval(heartbeat, 15000);
+    const heartbeatWhenVisible = () => {
+      if (!document.hidden) heartbeat();
+    };
+    document.addEventListener("visibilitychange", heartbeatWhenVisible);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", heartbeatWhenVisible);
+    };
+  }, [room?.id, room?.userId]);
   useEffect(() => {
     pollMessages();
     const timer = setInterval(pollMessages, 2500);
@@ -125,6 +176,7 @@ function useRoom() {
     }
     refreshSequence.current += 1;
     const enteredRoom = { ...data.room, userId: data.userId };
+    if (Number.isFinite(data.serverNow)) serverClockOffset.current = data.serverNow - Date.now();
     roomRef.current = enteredRoom;
     setRoom(enteredRoom);
     setMessages([]);
@@ -161,16 +213,32 @@ function useRoom() {
     return result;
   };
   const savePlayback = async (patch) => {
-    await request(`rooms/${room.id}/playback`, {
+    const activeRoom = roomRef.current;
+    if (!activeRoom) throw new Error("Join a room before controlling playback.");
+    const actorStorageKey = `syncplay-playback-actor-${activeRoom.id}`;
+    let clientId = sessionStorage.getItem(actorStorageKey);
+    if (!clientId) {
+      clientId = globalThis.crypto?.randomUUID?.().replace(/-/g, "") ||
+        `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`;
+      sessionStorage.setItem(actorStorageKey, clientId);
+    }
+    const sequenceKey = `syncplay-playback-sequence-${activeRoom.id}-${clientId}`;
+    const clientSequence = Number(sessionStorage.getItem(sequenceKey) || 0) + 1;
+    sessionStorage.setItem(sequenceKey, String(clientSequence));
+    const currentPlayback = activeRoom.playback || {};
+    const result = await request(`rooms/${activeRoom.id}/playback`, {
       method: "POST",
       body: JSON.stringify({
-        userId: localStorage.getItem(`syncplay-user-${room.id}`),
+        userId: activeRoom.userId,
+        clientId,
+        clientSequence,
+        baseRevision: currentPlayback.revision || 0,
+        baseSessionVersion: currentPlayback.sessionVersion || 0,
+        sessionId: currentPlayback.sessionId || "",
         ...patch,
       }),
     });
-    setRoom((current) => current?.id === room.id
-      ? { ...current, playback: { ...current.playback, ...patch, updatedBy: room.userId, updatedAt: Date.now() } }
-      : current);
+    return result;
   };
   const leave = async () => {
     const activeRoom = roomRef.current;
@@ -200,6 +268,7 @@ function useRoom() {
     enter,
     send,
     savePlayback,
+    serverClockOffset,
     leave,
   };
 }
@@ -216,6 +285,7 @@ export default function App() {
     enter,
     send,
     savePlayback,
+    serverClockOffset,
     leave,
   } = useRoom();
   const [joinOpen, setJoinOpen] = useState(false);
@@ -239,22 +309,25 @@ export default function App() {
     return () => media.removeEventListener?.("change", updateLayout);
   }, []);
   const playerRef = useRef(null);
-  const requestedVideoIdRef = useRef("");
-  const syncedVideoIdRef = useRef("");
-  const videoRemovedRef = useRef(false);
   const playerMountRef = useRef(null);
   const playerReadyRef = useRef(false);
-  const playbackPublishInFlightRef = useRef(false);
-  const syncCommandUntilRef = useRef(0);
-  const syncCommandExpectedPlayingRef = useRef(false);
-  const syncGuestPlaybackRef = useRef(null);
+  const lastAppliedSessionRef = useRef(null);
+  const sessionObservedPlayingRef = useRef(null);
+  const lastLoadCommandRef = useRef(null);
+  const lastTransportCommandRef = useRef(null);
+  const pendingSelectionRef = useRef(null);
+  const pendingLocalActionRef = useRef(null);
+  const suppressPlayerEventRef = useRef(null);
+  const lastAutoplayNoticeAtRef = useRef(0);
+  const lastDriftCorrectionAtRef = useRef(0);
+  const playerSampleRef = useRef(null);
+  const playbackActionRef = useRef(null);
+  const syncPlaybackRef = useRef(null);
   const roomRef = useRef(room);
   roomRef.current = room;
   const isHost = !!room && !!room.userId && room.userId === room.hostId;
   const activeControllerId = room?.playbackControllers?.[0] || "";
-  const canControl = activeControllerId
-    ? room?.userId === activeControllerId
-    : isHost;
+  const canControl = isHost || (!!activeControllerId && room?.userId === activeControllerId);
   const canControlRef = useRef(canControl);
   canControlRef.current = canControl;
   const notify = (text) => {
@@ -286,10 +359,6 @@ export default function App() {
     if (changes.length)
       notifyRef.current(changes.join(" · "));
   }, [room?.id, room?.participants, room?.userId]);
-  const markSyncCommand = (playing) => {
-    syncCommandExpectedPlayingRef.current = playing;
-    syncCommandUntilRef.current = Date.now() + 2000;
-  };
   const noticeRoomRef = useRef(null);
   const seenMessageIdsRef = useRef(new Set());
 
@@ -359,92 +428,76 @@ export default function App() {
     };
   }, [room?.id, room?.userId]);
 
-  const publishPlayback = useCallback(async (overrides) => {
+  const state = room?.playback;
+  const applyPlaybackResponse = (response, roomId = roomRef.current?.id) => {
+    const playback = response?.playback;
+    if (!playback || !roomId) return;
+    const latest = roomRef.current;
+    if (latest?.id !== roomId || playback.revision < (latest.playback?.revision || 0)) return;
+    const updated = { ...latest, playback };
+    roomRef.current = updated;
+    if (pendingLocalActionRef.current && playback.revision > pendingLocalActionRef.current.baseRevision)
+      pendingLocalActionRef.current = null;
+    setRoom((current) => current?.id === roomId && playback.revision >= (current.playback?.revision || 0)
+      ? { ...current, playback }
+      : current);
+  };
+  const sendPlaybackAction = async (action, patch) => {
     const activeRoom = roomRef.current;
-    const player = playerRef.current;
-    if (
-      playbackPublishInFlightRef.current ||
-      !activeRoom ||
-      (activeRoom.userId !== activeRoom.hostId &&
-        !(activeRoom.playbackControllers || []).includes(activeRoom.userId)) ||
-      videoRemovedRef.current ||
-      !playerReadyRef.current ||
-      !player
-    )
-      return;
-    const video = player.getVideoData?.() || {};
-    if (!video.video_id) return;
-    if (requestedVideoIdRef.current && video.video_id !== requestedVideoIdRef.current) return;
-    if (video.video_id === requestedVideoIdRef.current) requestedVideoIdRef.current = "";
-    const playerState = player.getPlayerState?.();
-    const playing =
-      overrides?.playing ??
-      (playerState === window.YT.PlayerState.PLAYING
-        ? true
-        : playerState === window.YT.PlayerState.PAUSED ||
-            playerState === window.YT.PlayerState.ENDED
-          ? false
-          : activeRoom.playback?.playing ?? false);
-    const state = {
-      videoId: video.video_id,
-      title: video.title || "YouTube video",
-      time: player.getCurrentTime?.() || 0,
-      playing,
-      updatedBy: activeRoom.userId,
-      ...overrides,
+    if (!activeRoom || !canControlRef.current) return;
+    const current = activeRoom.playback || {};
+    pendingLocalActionRef.current = {
+      baseRevision: current.revision || 0,
+      sessionId: patch.sessionId || current.sessionId,
+      startedAt: Date.now(),
     };
-    playbackPublishInFlightRef.current = true;
+    const createsSession = action === "select" || action === "stop";
+    const sessionId = createsSession
+      ? patch.sessionId || globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`
+      : current.sessionId;
+    const payload = {
+      ...patch,
+      action,
+      sessionId,
+      baseRevision: current.revision || 0,
+      baseSessionVersion: current.sessionVersion || 0,
+    };
     try {
-      await request(`rooms/${activeRoom.id}/playback`, {
-        method: "POST",
-        body: JSON.stringify({ userId: activeRoom.userId, ...state }),
-      });
-      const playback = { ...state, updatedBy: activeRoom.userId, updatedAt: Date.now() };
-      const latestRoom = roomRef.current;
-      if (latestRoom?.id === activeRoom.id) {
-        roomRef.current = { ...latestRoom, playback };
-        setRoom((current) => current?.id === activeRoom.id ? { ...current, playback } : current);
-      }
+      const response = await savePlayback(payload);
+      applyPlaybackResponse(response, activeRoom.id);
+      return response.playback;
     } catch (error) {
+      if (error.data?.playback)
+        applyPlaybackResponse({ playback: error.data.playback, serverNow: error.data.serverNow }, activeRoom.id);
+      if (error.status && error.status < 500) pendingLocalActionRef.current = null;
+      console.warn("[SyncPlay] Playback command failed", {
+        roomId: activeRoom.id,
+        action,
+        message: error.message,
+        status: error.status,
+      });
       notifyRef.current(error.message);
-    } finally {
-      playbackPublishInFlightRef.current = false;
+      return null;
     }
-  }, []);
-  const publishRef = useRef(publishPlayback);
-  publishRef.current = publishPlayback;
+  };
+  playbackActionRef.current = sendPlaybackAction;
 
   useEffect(() => {
     let active = true;
-    if (!room?.id)
-      return () => {
-        active = false;
-      };
+    let previousReadyCallback = null;
+    let readyCallback = null;
+    if (!room?.id) return undefined;
     const initPlayer = () => {
-      if (
-        !active ||
-        !window.YT?.Player ||
-        playerRef.current ||
-        !playerMountRef.current
-      )
-        return;
+      if (!active || !window.YT?.Player || playerRef.current || !playerMountRef.current) return;
       playerMountRef.current.replaceChildren();
       const playerElement = document.createElement("div");
       playerElement.id = "syncplay-youtube-player";
       playerMountRef.current.appendChild(playerElement);
-      playerRef.current = new window.YT.Player(playerElement, {
+      const player = new window.YT.Player(playerElement, {
         width: "100%",
         height: "100%",
         videoId: "",
-        playerVars: {
-          controls: 1,
-          disablekb: 0,
-          fs: 1,
-          playsinline: 1,
-          rel: 0,
-          iv_load_policy: 3,
-          origin: location.origin,
-        },
+        playerVars: { controls: 1, disablekb: 0, fs: 1, playsinline: 1, rel: 0, iv_load_policy: 3, origin: location.origin },
         events: {
           onReady: () => {
             if (!active) return;
@@ -453,49 +506,85 @@ export default function App() {
           },
           onStateChange: (event) => {
             if (!active) return;
-            const currentVideoId = playerRef.current?.getVideoData?.()?.video_id;
-            if (
-              canControlRef.current &&
-              requestedVideoIdRef.current &&
-              currentVideoId !== requestedVideoIdRef.current &&
-              event.data === window.YT.PlayerState.PLAYING
-            )
-              requestedVideoIdRef.current = "";
-            if (
-              !canControlRef.current &&
-              currentVideoId &&
-              currentVideoId !== roomRef.current?.playback?.videoId
-            )
-              syncedVideoIdRef.current = "";
-            if (
-              [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.ENDED].includes(event.data) &&
-              canControlRef.current &&
-              (Date.now() >= syncCommandUntilRef.current ||
-                (event.data === window.YT.PlayerState.PLAYING) !== syncCommandExpectedPlayingRef.current)
-            ) {
-              publishRef.current({
-                playing: event.data === window.YT.PlayerState.PLAYING,
+            const activeRoom = roomRef.current;
+            const authoritative = activeRoom?.playback;
+            const actualVideoId = player.getVideoData?.()?.video_id || "";
+            if (!authoritative?.videoId || actualVideoId !== authoritative.videoId ||
+                (authoritative.sessionId && lastAppliedSessionRef.current !== authoritative.sessionId)) return;
+            if (![PLAYER_STATE.PLAYING, PLAYER_STATE.PAUSED, PLAYER_STATE.ENDED].includes(event.data)) return;
+            if (player.getPlayerState?.() !== event.data) return;
+            const playing = event.data === PLAYER_STATE.PLAYING;
+            if (playing) sessionObservedPlayingRef.current = authoritative.sessionId;
+            if (!playing && authoritative.playing && sessionObservedPlayingRef.current !== authoritative.sessionId)
+              return;
+            const suppressed = suppressPlayerEventRef.current;
+            if (suppressed && suppressed.sessionId === authoritative.sessionId && Date.now() < suppressed.until) {
+              if (suppressed.playing === playing) suppressPlayerEventRef.current = null;
+              return;
+            }
+            if (!canControlRef.current) return;
+            if (event.data === PLAYER_STATE.ENDED) {
+              playbackActionRef.current?.("ended", {
+                videoId: authoritative.videoId,
+                sessionId: authoritative.sessionId,
+                time: player.getDuration?.() || player.getCurrentTime?.() || 0,
+                playing: false,
+                playbackRate: Number(player.getPlaybackRate?.()) || 1,
               });
-            } else if (!canControlRef.current) {
-              syncGuestPlaybackRef.current?.();
+              return;
+            }
+            playbackActionRef.current?.(playing ? "play" : "pause", {
+              videoId: authoritative.videoId,
+              sessionId: authoritative.sessionId,
+              time: player.getCurrentTime?.() || 0,
+              playing,
+              playbackRate: Number(player.getPlaybackRate?.()) || 1,
+            });
+          },
+          onPlaybackRateChange: (event) => {
+            if (!active || !canControlRef.current) return;
+            const activeRoom = roomRef.current;
+            const authoritative = activeRoom?.playback;
+            const actualVideoId = player.getVideoData?.()?.video_id || "";
+            if (!authoritative?.videoId || actualVideoId !== authoritative.videoId ||
+                (authoritative.sessionId && lastAppliedSessionRef.current !== authoritative.sessionId)) return;
+            if (Math.abs((Number(player.getPlaybackRate?.()) || 1) - (Number(event.data) || 1)) > 0.01) return;
+            if (Math.abs((Number(event.data) || 1) - (Number(authoritative.playbackRate) || 1)) < 0.01) return;
+            playbackActionRef.current?.("rate", {
+              videoId: authoritative.videoId,
+              sessionId: authoritative.sessionId,
+              time: player.getCurrentTime?.() || 0,
+              playing: player.getPlayerState?.() === PLAYER_STATE.PLAYING,
+              playbackRate: Number(event.data) || 1,
+            });
+          },
+          onAutoplayBlocked: () => {
+            if (active && Date.now() - lastAutoplayNoticeAtRef.current > 15000) {
+              lastAutoplayNoticeAtRef.current = Date.now();
+              notifyRef.current("Your browser blocked automatic playback. Press Play in the video player to join the room playback.");
             }
           },
-          onError: () => {
-            if (active)
-              notifyRef.current(
-                "This video cannot be embedded. Try another YouTube video.",
-              );
+          onError: (event) => {
+            if (!active) return;
+            console.warn("[SyncPlay] YouTube player error", {
+              roomId: roomRef.current?.id,
+              videoId: roomRef.current?.playback?.videoId,
+              code: event.data,
+            });
+            notifyRef.current("This video could not be played here. Try another YouTube video or allow playback in your browser.");
           },
         },
       });
+      playerRef.current = player;
     };
     if (window.YT?.Player) initPlayer();
     else {
-      const previous = window.onYouTubeIframeAPIReady;
-      window.onYouTubeIframeAPIReady = () => {
-        previous?.();
+      previousReadyCallback = window.onYouTubeIframeAPIReady;
+      readyCallback = () => {
+        previousReadyCallback?.();
         initPlayer();
       };
+      window.onYouTubeIframeAPIReady = readyCallback;
       if (!document.querySelector("script[data-syncplay-youtube]")) {
         const script = document.createElement("script");
         script.src = "https://www.youtube.com/iframe_api";
@@ -505,97 +594,165 @@ export default function App() {
     }
     return () => {
       active = false;
+      if (readyCallback && window.onYouTubeIframeAPIReady === readyCallback)
+        window.onYouTubeIframeAPIReady = previousReadyCallback || null;
       playerRef.current?.destroy?.();
       playerRef.current = null;
-      syncedVideoIdRef.current = "";
       playerMountRef.current?.replaceChildren();
+      lastAppliedSessionRef.current = null;
+      sessionObservedPlayingRef.current = null;
+      lastLoadCommandRef.current = null;
+      lastTransportCommandRef.current = null;
+      pendingSelectionRef.current = null;
+      playerSampleRef.current = null;
       playerReadyRef.current = false;
       setPlayerReady(false);
     };
   }, [room?.id]);
 
-  const state = room?.playback;
   useEffect(() => {
-    const player = playerRef.current;
-    if (!playerReady || !player || !room?.id || !state) return;
-    if (state.videoId && ((canControl && state.updatedBy === room.userId) || (!state.updatedBy && isHost && canControl))) return;
-    const syncPlayback = () => {
-      if (!state.videoId) {
-        if (syncedVideoIdRef.current || player.getPlayerState?.() !== window.YT.PlayerState.UNSTARTED) {
-          markSyncCommand(false);
-          player.stopVideo();
-          syncedVideoIdRef.current = "";
-        }
-        return;
+    if (!playerReady || !room?.id) return undefined;
+    const synchronize = () => {
+      const player = playerRef.current;
+      const activeRoom = roomRef.current;
+      const playback = activeRoom?.playback;
+      if (!player || !activeRoom || activeRoom.id !== room.id || !playback) return;
+      const pendingAction = pendingLocalActionRef.current;
+      if (pendingAction) {
+        if (playback.revision === pendingAction.baseRevision && Date.now() - pendingAction.startedAt < 5000)
+          return;
+        pendingLocalActionRef.current = null;
       }
-      const currentVideo = player.getVideoData?.()?.video_id;
-      const elapsed = state.playing
-        ? Math.max(0, (Date.now() - state.updatedAt) / 1000)
-        : 0;
-      const targetTime = Math.max(0, state.time + elapsed);
-      if (currentVideo !== state.videoId) {
-        if (syncedVideoIdRef.current !== state.videoId) {
-          syncedVideoIdRef.current = state.videoId;
-          const command = state.playing ? "loadVideoById" : "cueVideoById";
-          markSyncCommand(state.playing);
-          player[command]({ videoId: state.videoId, startSeconds: targetTime });
-        }
-        return;
-      }
-      const playerState = player.getPlayerState?.();
-      if (
-        [window.YT.PlayerState.PLAYING, window.YT.PlayerState.PAUSED, window.YT.PlayerState.CUED].includes(playerState)
-      ) {
-        const actualTime = player.getCurrentTime?.() || 0;
-        if (Math.abs(actualTime - targetTime) > 3) {
-          markSyncCommand(state.playing);
-          player.seekTo(targetTime, true);
+      const pendingSelection = pendingSelectionRef.current;
+      if (pendingSelection) {
+        if (playback.sessionId === pendingSelection.sessionId) {
+          pendingSelectionRef.current = null;
+        } else if (playback.revision === pendingSelection.baseRevision && Date.now() - pendingSelection.startedAt < 12_000) {
+          return;
+        } else {
+          pendingSelectionRef.current = null;
         }
       }
-      if (
-        state.playing &&
-        [
-          window.YT.PlayerState.PAUSED,
-          window.YT.PlayerState.CUED,
-          window.YT.PlayerState.ENDED,
-        ].includes(playerState)
-      ) {
-        markSyncCommand(true);
-        player.playVideo();
-      }
-      if (
-        !state.playing &&
-        [window.YT.PlayerState.PLAYING, window.YT.PlayerState.BUFFERING].includes(playerState)
-      ) {
-        markSyncCommand(false);
-        player.pauseVideo();
+      const playerState = player.getPlayerState?.() ?? PLAYER_STATE.UNSTARTED;
+      const actualVideoId = player.getVideoData?.()?.video_id || "";
+      if (playback.playing && actualVideoId === playback.videoId &&
+          (!playback.sessionId || lastAppliedSessionRef.current === playback.sessionId) &&
+          playerState === PLAYER_STATE.PLAYING)
+        sessionObservedPlayingRef.current = playback.sessionId;
+      const local = {
+        videoId: actualVideoId,
+        sessionId: lastAppliedSessionRef.current,
+        playerState,
+        currentTime: player.getCurrentTime?.() || 0,
+        playbackRate: Number(player.getPlaybackRate?.()) || 1,
+      };
+      if (local.videoId === playback.videoId && local.sessionId === playback.sessionId)
+        lastLoadCommandRef.current = null;
+      const commands = planPlaybackSync({
+        playback,
+        local,
+        serverNow: Date.now() + serverClockOffset.current,
+        lastDriftCorrectionAt: lastDriftCorrectionAtRef.current,
+      });
+      for (const command of commands) {
+        if (command.type === "stop") {
+          const lastCommand = lastTransportCommandRef.current;
+          if (lastCommand?.type === "stop" && Date.now() - lastCommand.at < 1800) continue;
+          lastTransportCommandRef.current = { type: "stop", sessionId: playback.sessionId, at: Date.now() };
+          lastAppliedSessionRef.current = null;
+          sessionObservedPlayingRef.current = null;
+          pendingSelectionRef.current = null;
+          suppressPlayerEventRef.current = { sessionId: playback.sessionId, playing: false, until: Date.now() + 2000 };
+          player.stopVideo?.();
+        } else if (command.type === "load" || command.type === "cue") {
+          const lastLoad = lastLoadCommandRef.current;
+          if (lastLoad?.sessionId === command.sessionId && Date.now() - lastLoad.at < 8000) continue;
+          lastLoadCommandRef.current = { sessionId: command.sessionId, at: Date.now() };
+          lastAppliedSessionRef.current = command.sessionId;
+          if (lastAppliedSessionRef.current !== sessionObservedPlayingRef.current)
+            sessionObservedPlayingRef.current = null;
+          suppressPlayerEventRef.current = { sessionId: command.sessionId, playing: playback.playing, until: Date.now() + 2000 };
+          const method = command.type === "load" ? "loadVideoById" : "cueVideoById";
+          player[method]?.({ videoId: command.videoId, startSeconds: command.startSeconds });
+          if (command.playbackRate !== 1) {
+            window.setTimeout(() => {
+              if (roomRef.current?.playback?.sessionId === command.sessionId)
+                player.setPlaybackRate?.(command.playbackRate);
+            }, 500);
+          }
+        } else if (command.type === "play") {
+          const lastCommand = lastTransportCommandRef.current;
+          if (lastCommand?.type === "play" && lastCommand.sessionId === playback.sessionId && Date.now() - lastCommand.at < 8000) continue;
+          lastTransportCommandRef.current = { type: "play", sessionId: playback.sessionId, at: Date.now() };
+          suppressPlayerEventRef.current = { sessionId: playback.sessionId, playing: true, until: Date.now() + 2000 };
+          player.playVideo?.();
+        } else if (command.type === "pause") {
+          const lastCommand = lastTransportCommandRef.current;
+          if (lastCommand?.type === "pause" && lastCommand.sessionId === playback.sessionId && Date.now() - lastCommand.at < 1800) continue;
+          lastTransportCommandRef.current = { type: "pause", sessionId: playback.sessionId, at: Date.now() };
+          suppressPlayerEventRef.current = { sessionId: playback.sessionId, playing: false, until: Date.now() + 2000 };
+          player.pauseVideo?.();
+        } else if (command.type === "seek") {
+          lastDriftCorrectionAtRef.current = Date.now();
+          playerSampleRef.current = null;
+          player.seekTo?.(command.seconds, true);
+        } else if (command.type === "rate") {
+          const supportedRates = player.getAvailablePlaybackRates?.() || [1];
+          if (supportedRates.some((rate) => Math.abs(rate - command.playbackRate) < 0.01))
+            player.setPlaybackRate?.(command.playbackRate);
+        }
       }
     };
-    syncGuestPlaybackRef.current = syncPlayback;
-    syncPlayback();
-    const timer = setInterval(syncPlayback, 1000);
+    syncPlaybackRef.current = synchronize;
+    synchronize();
+    const timer = setInterval(synchronize, 750);
     return () => {
       clearInterval(timer);
-      if (syncGuestPlaybackRef.current === syncPlayback)
-        syncGuestPlaybackRef.current = null;
+      if (syncPlaybackRef.current === synchronize) syncPlaybackRef.current = null;
     };
-  }, [room?.id, room?.userId, isHost, canControl, playerReady, state?.videoId, state?.playing, state?.time, state?.updatedAt, state?.updatedBy]);
+  }, [playerReady, room?.id]);
 
   useEffect(() => {
+    if (!playerReady || !room?.id) return undefined;
     const timer = setInterval(() => {
       const player = playerRef.current;
-      if (!playerReadyRef.current || !player) return;
       const activeRoom = roomRef.current;
-      const controlsCurrentVideo = activeRoom &&
-        (activeRoom.userId === activeRoom.hostId ||
-          (activeRoom.playbackControllers || []).includes(activeRoom.userId));
-      const ownsPlaybackUpdate = activeRoom?.playback?.updatedBy === activeRoom?.userId ||
-        (!activeRoom?.playback?.updatedBy && activeRoom?.userId === activeRoom?.hostId);
-      if (canControlRef.current && controlsCurrentVideo && ownsPlaybackUpdate && player.getVideoData?.()?.video_id)
-        publishRef.current();
-    }, 2500);
+      const playback = activeRoom?.playback;
+      if (!player || !playback?.videoId || !canControlRef.current ||
+          player.getVideoData?.()?.video_id !== playback.videoId ||
+          (playback.sessionId && lastAppliedSessionRef.current !== playback.sessionId)) {
+        playerSampleRef.current = null;
+        return;
+      }
+      const now = Date.now();
+      const playerState = player.getPlayerState?.();
+      if (![PLAYER_STATE.PLAYING, PLAYER_STATE.PAUSED].includes(playerState)) {
+        playerSampleRef.current = null;
+        return;
+      }
+      const currentTime = Number(player.getCurrentTime?.()) || 0;
+      const playbackRate = Number(player.getPlaybackRate?.()) || 1;
+      const sample = playerSampleRef.current;
+      if (sample && sample.sessionId === playback.sessionId &&
+          sample.playerState === playerState && now - sample.at < 2000 &&
+          now - lastDriftCorrectionAtRef.current > 1200) {
+        const expectedAdvance = (now - sample.at) / 1000 * sample.playbackRate;
+        const actualAdvance = currentTime - sample.time;
+        if (Math.abs(actualAdvance - expectedAdvance) > 1.25) {
+          lastDriftCorrectionAtRef.current = now;
+          playbackActionRef.current?.("seek", {
+            videoId: playback.videoId,
+            sessionId: playback.sessionId,
+            time: currentTime,
+            playing: playerState === PLAYER_STATE.PLAYING,
+            playbackRate,
+          });
+        }
+      }
+      playerSampleRef.current = { sessionId: playback.sessionId, playerState, time: currentTime, playbackRate, at: now };
+    }, 500);
     return () => clearInterval(timer);
-  }, []);
+  }, [playerReady, room?.id]);
 
   const createRoom = async () => {
     try {
@@ -632,44 +789,40 @@ export default function App() {
     const videoId = video.videoId;
     if (!canControl || !playerReady)
       return notify("Ask the host for playback access.");
-    try {
-      videoRemovedRef.current = false;
-      requestedVideoIdRef.current = videoId;
-      playerRef.current.loadVideoById(videoId);
-      await savePlayback({
-        videoId,
-        title: video.title || "YouTube video",
-        time: 0,
-        playing: true,
-      });
-    } catch (error) {
-      notify(error.message);
-    }
+    const currentPlayback = roomRef.current?.playback || {};
+    const sessionId = globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+    pendingSelectionRef.current = {
+      sessionId,
+      baseRevision: currentPlayback.revision || 0,
+      startedAt: Date.now(),
+    };
+    // Invoke the player inside the click gesture to preserve browser autoplay permission.
+    lastAppliedSessionRef.current = sessionId;
+    sessionObservedPlayingRef.current = null;
+    lastTransportCommandRef.current = null;
+    suppressPlayerEventRef.current = { sessionId, playing: true, until: Date.now() + 2000 };
+    playerRef.current?.loadVideoById?.({ videoId, startSeconds: 0 });
+    const result = await sendPlaybackAction("select", {
+      videoId,
+      title: video.title || "YouTube video",
+      time: 0,
+      playing: true,
+      playbackRate: 1,
+      sessionId,
+    });
+    pendingSelectionRef.current = null;
+    if (!result) syncPlaybackRef.current?.();
   };
   const removeVideo = async () => {
     if (!(canControl || isHost) || !room) return false;
-    videoRemovedRef.current = true;
-    requestedVideoIdRef.current = "";
-    playerRef.current?.stopVideo?.();
-    setRoom((current) => current?.id === room.id
-      ? {
-          ...current,
-          playback: {
-            videoId: null,
-            title: "Nothing playing yet",
-            time: 0,
-            playing: false,
-            updatedAt: Date.now(),
-          },
-        }
-      : current);
-    try {
-      await savePlayback({ videoId: null, title: 'Nothing playing yet', time: 0, playing: false });
-      return true;
-    } catch (error) {
-      notify(error.message);
-      return false;
-    }
+    const result = await sendPlaybackAction("stop", {
+      videoId: null,
+      title: "Nothing playing yet",
+      time: 0,
+      playing: false,
+      playbackRate: 1,
+    });
+    return !!result;
   };
   const chatSubmit = async (event) => {
     event.preventDefault();

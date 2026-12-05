@@ -13,6 +13,7 @@ const relatedCache =
 const PRESENCE_TIMEOUT_MS = 60_000;
 const PRESENCE_WRITE_INTERVAL_MS = 10_000;
 const OWNER_ROOM_TTL_SECONDS = 30 * 24 * 60 * 60;
+const PLAYBACK_RATES = new Set([0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]);
 const clean = (v, max) =>
   String(v ?? "")
     .replace(/[<>\u0000-\u001f]/g, "")
@@ -66,10 +67,30 @@ async function acquireLock(key) {
       token,
       "NX",
       "PX",
-      10000,
+      30000,
     ]);
     if (acquired === "OK") {
+      let renewalInFlight = false;
+      const renewalTimer = setInterval(async () => {
+        if (renewalInFlight) return;
+        renewalInFlight = true;
+        try {
+          await redis([
+            "EVAL",
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], 30000) else return 0 end",
+            1,
+            lockKey,
+            token,
+          ]);
+        } catch {
+          // Playback commits also use a revision compare-and-write guard.
+        } finally {
+          renewalInFlight = false;
+        }
+      }, 10000);
+      renewalTimer.unref?.();
       return async () => {
+        clearInterval(renewalTimer);
         try {
           await redis([
             "EVAL",
@@ -89,16 +110,32 @@ async function acquireLock(key) {
 }
 async function readRoom(roomId) {
   const result = await redis(["GET", `syncplay:room:${roomId}`]);
-  return result === null
-    ? memory.get(roomId) || null
+  const hasRedis = !!(process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN);
+  const room = result === null
+    ? (hasRedis ? null : memory.get(roomId) || null)
     : result
       ? JSON.parse(result)
       : null;
+  if (room) {
+    room.playback ||= emptyPlayback();
+    room.playback.playbackRate = PLAYBACK_RATES.has(Number(room.playback.playbackRate))
+      ? Number(room.playback.playbackRate)
+      : 1;
+    room.playback.sessionVersion = Number(room.playback.sessionVersion) || 0;
+    room.playback.revision = Number(room.playback.revision) || 0;
+    room.playback.sessionId ||= room.playback.videoId
+      ? `legacy-${room.playback.videoId}`
+      : null;
+    room.playback.clientSequences ||= {};
+  }
+  return room;
 }
 async function readOwnerRoom(ownerId) {
   const result = await redis(["GET", `syncplay:owner:${ownerId}`]);
   return result === null
-    ? ownerRooms.get(ownerId) || null
+    ? (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN
+      ? null
+      : ownerRooms.get(ownerId) || null)
     : result
       ? JSON.parse(result)
       : null;
@@ -121,6 +158,27 @@ async function writeRoom(room) {
     room.ownerId ? OWNER_ROOM_TTL_SECONDS : 86400,
   ]);
   return stored;
+}
+export async function writePlaybackRoom(room, expectedRevision) {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) {
+    await writeRoom(room);
+    return true;
+  }
+  const ttl = room.ownerId ? OWNER_ROOM_TTL_SECONDS : 86400;
+  const committed = await redis([
+    "EVAL",
+    "local raw = redis.call('get', KEYS[1]); if not raw then return 0 end; local room = cjson.decode(raw); local revision = 0; if type(room.playback) == 'table' then revision = tonumber(room.playback.revision or 0) or 0 end; if revision ~= tonumber(ARGV[1]) then return 0 end; redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1",
+    1,
+    `syncplay:room:${room.id}`,
+    expectedRevision,
+    JSON.stringify(room),
+    ttl,
+  ]);
+  if (Number(committed) !== 1) return false;
+  memory.set(room.id, room);
+  return true;
 }
 async function saveMessage(roomId, message) {
   const room = await readRoom(roomId);
@@ -174,8 +232,13 @@ function promoteHost(room) {
       title: "Nothing playing yet",
       time: 0,
       playing: false,
+      playbackRate: 1,
       updatedBy: null,
       updatedAt: now,
+      sessionId: randomBytes(12).toString("hex"),
+      sessionVersion: (Number(room.playback.sessionVersion) || 0) + 1,
+      revision: (Number(room.playback.revision) || 0) + 1,
+      clientSequences: {},
     };
   }
 }
@@ -223,7 +286,27 @@ function json(res, status, data) {
 }
 function publicRoom(room) {
   const { ownerId, ...visibleRoom } = room;
+  if (visibleRoom.playback) visibleRoom.playback = publicPlayback(visibleRoom.playback);
   return visibleRoom;
+}
+function publicPlayback(playback) {
+  const { clientSequences, ...visiblePlayback } = playback;
+  return visiblePlayback;
+}
+function emptyPlayback() {
+  return {
+    videoId: null,
+    title: "Nothing playing yet",
+    time: 0,
+    playing: false,
+    playbackRate: 1,
+    updatedBy: null,
+    updatedAt: Date.now(),
+    sessionId: null,
+    sessionVersion: 0,
+    revision: 0,
+    clientSequences: {},
+  };
 }
 export default async function handler(req, res) {
   const requestOrigin = req.headers.origin;
@@ -282,8 +365,8 @@ export default async function handler(req, res) {
       if (/^[A-Z0-9]{6}$/.test(target)) lockKey = `room:${target}`;
     } else if (
       parts[0] === "rooms" &&
-      ["state", "leave", "chat", "playback", "controllers"].includes(parts[2]) &&
-      (parts[2] === "state" ? method === "GET" : method === "POST")
+      ["leave", "chat", "playback", "controllers", "heartbeat"].includes(parts[2]) &&
+      method === "POST"
     ) {
       const roomId = String(parts[1] || "").toUpperCase();
       if (/^[A-Z0-9]{6}$/.test(roomId)) lockKey = `room:${roomId}`;
@@ -304,9 +387,7 @@ export default async function handler(req, res) {
       if (!searchRoom || !searchRoom.participants.some((participant) => participant.id === userId))
         return json(res, 403, { error: 'Join the room before searching for videos.' });
       const activeControllerId = searchRoom.playbackControllers?.[0] || "";
-      const canSearch = activeControllerId
-        ? userId === activeControllerId
-        : userId === searchRoom.hostId;
+      const canSearch = userId === searchRoom.hostId || userId === activeControllerId;
       if (!canSearch)
         return json(res, 403, { error: 'The host has not granted you playback access.' });
       const pageToken = String(req.query.pageToken || '').slice(0, 300);
@@ -400,6 +481,7 @@ export default async function handler(req, res) {
             return json(res, 200, {
               room: publicRoom(existingRoom),
               userId: mapping.userId,
+              serverNow: Date.now(),
             });
           }
         }
@@ -419,11 +501,11 @@ export default async function handler(req, res) {
         hostId: userId,
         participants: [participant],
         playbackControllers: [],
-        playback: null,
+        playback: emptyPlayback(),
       };
       await writeRoom(room);
       if (ownerId) await writeOwnerRoom(ownerId, { roomId, userId });
-      return json(res, 201, { room: publicRoom(room), userId });
+      return json(res, 201, { room: publicRoom(room), userId, serverNow: Date.now() });
     }
     const roomId = String(parts[1] || "").toUpperCase();
     if (parts[1] === "join" && method === "POST") {
@@ -453,6 +535,7 @@ export default async function handler(req, res) {
         return json(res, 200, {
           room: publicRoom(room),
           userId: returningUser.id,
+          serverNow: Date.now(),
         });
       }
       const userId = randomBytes(12).toString("hex");
@@ -464,7 +547,7 @@ export default async function handler(req, res) {
       });
       await writeRoom(room);
       await announceDepartures(room.id, departed);
-      return json(res, 200, { room: publicRoom(room), userId });
+      return json(res, 200, { room: publicRoom(room), userId, serverNow: Date.now() });
     }
     if (!/^[A-Z0-9]{6}$/.test(roomId))
       return json(res, 400, { error: "Invalid room code." });
@@ -521,15 +604,17 @@ export default async function handler(req, res) {
         room: publicRoom(room),
       });
     }
-    if (parts[2] === "state" && method === "GET") {
-      const userId = String(req.query.userId || "");
-      const p = room.participants.find((x) => x.id === userId);
+    if (parts[2] === "heartbeat" && method === "POST") {
+      const userId = String(req.body?.userId || "");
+      const participant = room.participants.find((x) => x.id === userId);
+      if (!participant)
+        return json(res, 403, { error: "You are no longer a member of this room. Rejoin to continue." });
       const originalRoster = room.participants
         .map((participant) => participant.id)
         .join(",");
       let presenceChanged = false;
-      if (p && Date.now() - p.seenAt >= PRESENCE_WRITE_INTERVAL_MS) {
-        p.seenAt = Date.now();
+      if (Date.now() - participant.seenAt >= PRESENCE_WRITE_INTERVAL_MS) {
+        participant.seenAt = Date.now();
         presenceChanged = true;
       }
       const departed = pruneParticipants(room);
@@ -540,7 +625,10 @@ export default async function handler(req, res) {
         await writeRoom(room);
         await announceDepartures(roomId, departed);
       }
-      return json(res, 200, { room: publicRoom(room) });
+      return json(res, 200, { ok: true, serverNow: Date.now() });
+    }
+    if (parts[2] === "state" && method === "GET") {
+      return json(res, 200, { room: publicRoom(room), serverNow: Date.now() });
     }
     if (parts[2] === "chat" && method === "POST") {
       const user = room.participants.find((p) => p.id === req.body?.userId);
@@ -575,27 +663,109 @@ export default async function handler(req, res) {
     }
     if (parts[2] === "playback" && method === "POST") {
       const userId = String(req.body?.userId || "");
+      if (!room.participants.some((participant) => participant.id === userId))
+        return json(res, 403, { error: "Join this room before controlling playback." });
       const activeControllerId = room.playbackControllers?.[0] || "";
-      const stoppingVideo = !req.body?.videoId && userId === room.hostId;
-      const canControl = stoppingVideo || (activeControllerId
-        ? userId === activeControllerId &&
-          room.participants.some((participant) => participant.id === userId)
-        : userId === room.hostId);
+      const canControl = userId === room.hostId || userId === activeControllerId;
       if (!canControl)
         return json(res, 403, { error: "The host has not granted you playback access." });
       const videoId = req.body?.videoId || null;
       if (videoId && !/^[\w-]{11}$/.test(videoId))
         return json(res, 400, { error: "Invalid YouTube video ID." });
+      const current = room.playback || emptyPlayback();
+      const action = clean(req.body?.action, 16) || "state";
+      if (!["select", "stop", "play", "pause", "seek", "rate", "ended", "state"].includes(action))
+        return json(res, 400, { error: "Unknown playback action." });
+      const clientId = clean(req.body?.clientId, 64);
+      const clientSequence = Number(req.body?.clientSequence);
+      if (!/^[a-zA-Z0-9_-]{12,64}$/.test(clientId))
+        return json(res, 400, { error: "Invalid playback client identity." });
+      const sequenceKey = `${userId}:${clientId}`;
+      const latestClientSequence = Number(current.clientSequences?.[sequenceKey]) || 0;
+      const conflict = (message) => json(res, 409, {
+        error: message,
+        playback: publicPlayback(current),
+        latestClientSequence,
+        serverNow: Date.now(),
+      });
+      if (!Number.isSafeInteger(clientSequence) || clientSequence < 1)
+        return json(res, 400, { error: "Missing playback command sequence." });
+      if (clientSequence <= latestClientSequence)
+        return conflict("This playback command arrived after a newer command and was ignored.");
+
+      const baseRevision = Number(req.body?.baseRevision);
+      const baseSessionVersion = Number(req.body?.baseSessionVersion);
+      const selectingVideo = action === "select" || action === "stop";
+      if (!selectingVideo && videoId !== current.videoId)
+        return conflict("This playback event belongs to a different video and was ignored.");
+      if (action === "select" && !videoId)
+        return json(res, 400, { error: "Choose a video before starting a video session." });
+      if (!Number.isSafeInteger(baseRevision) || baseRevision !== current.revision)
+        return conflict("A newer playback state already exists. The latest room state was restored.");
+      if (!selectingVideo && baseSessionVersion !== current.sessionVersion)
+        return conflict("This action belongs to an older video session and was ignored.");
+      if (!selectingVideo && req.body?.sessionId !== current.sessionId)
+        return conflict("This action belongs to an older video session and was ignored.");
+
+      const now = Date.now();
+      const sequences = { ...(current.clientSequences || {}) };
+      delete sequences[sequenceKey];
+      sequences[sequenceKey] = clientSequence;
+      const sequenceKeys = Object.keys(sequences);
+      for (const expiredKey of sequenceKeys.slice(0, Math.max(0, sequenceKeys.length - 32)))
+        delete sequences[expiredKey];
+      let sessionId = current.sessionId;
+      let sessionVersion = current.sessionVersion;
+      if (selectingVideo) {
+        sessionVersion += 1;
+        sessionId = clean(req.body?.sessionId, 80) || randomBytes(12).toString("hex");
+        if (sessionId === current.sessionId) sessionId = randomBytes(12).toString("hex");
+      }
+      const requestedRate = Number(req.body?.playbackRate ?? current.playbackRate ?? 1);
+      if (!PLAYBACK_RATES.has(requestedRate))
+        return json(res, 400, { error: "Unsupported YouTube playback speed." });
+      const requestedTime = Number(req.body?.time);
+      const time = Number.isFinite(requestedTime) ? Math.max(0, Math.min(86400, requestedTime)) : 0;
+      const playbackRate = requestedRate;
+      const playing = action === "play" ? true : ["pause", "ended", "stop"].includes(action)
+        ? false
+        : Boolean(req.body?.playing);
       room.playback = {
         videoId,
-        title: clean(req.body?.title, 120) || "YouTube video",
-        time: Math.max(0, Math.min(86400, Number(req.body?.time) || 0)),
-        playing: Boolean(req.body?.playing),
+        title: videoId ? clean(req.body?.title, 120) || current.title || "YouTube video" : "Nothing playing yet",
+        time: videoId ? time : 0,
+        playing: videoId ? playing : false,
+        playbackRate: videoId ? playbackRate : 1,
         updatedBy: userId,
-        updatedAt: Date.now(),
+        updatedAt: now,
+        sessionId,
+        sessionVersion,
+        revision: current.revision + 1,
+        clientSequences: sequences,
       };
-      await writeRoom(room);
-      return json(res, 200, { ok: true });
+      const committed = await writePlaybackRoom(room, current.revision);
+      if (!committed) {
+        const latest = await readRoom(roomId) || room;
+        return json(res, 409, {
+          error: "The room changed while this command was being committed. The latest state was restored.",
+          playback: publicPlayback(latest.playback),
+          latestClientSequence: Number(latest.playback.clientSequences?.[sequenceKey]) || 0,
+          serverNow: Date.now(),
+        });
+      }
+      if (process.env.SYNCPLAY_DEBUG === "true")
+        console.info("[SyncPlay] authoritative playback update", {
+          roomId,
+          action,
+          actorId: userId,
+          revision: room.playback.revision,
+          sessionVersion,
+          videoId,
+          time,
+          playing: room.playback.playing,
+          playbackRate,
+        });
+      return json(res, 200, { ok: true, playback: publicPlayback(room.playback), serverNow: now });
     }
     return json(res, 404, { error: "Not found." });
   } catch (error) {

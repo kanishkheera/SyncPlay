@@ -16,7 +16,12 @@ export async function request(path, options = {}) {
     throw new Error('The API returned a non-JSON response. Check that the backend is running and VITE_API_BASE_URL points to its /api endpoint.');
   }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || 'Something went wrong.');
+  if (!response.ok) {
+    const error = new Error(data.error || 'Something went wrong.');
+    error.status = response.status;
+    error.data = data;
+    throw error;
+  }
   return data;
 }
 
