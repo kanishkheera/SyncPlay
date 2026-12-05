@@ -11,6 +11,7 @@ const roomLockTails =
 const relatedCache =
   globalThis.__syncplayRelated || (globalThis.__syncplayRelated = new Map());
 const PRESENCE_WRITE_INTERVAL_MS = 10_000;
+const CONTROLLER_PRESENCE_TIMEOUT_MS = 60_000;
 const OWNER_ROOM_TTL_SECONDS = 30 * 24 * 60 * 60;
 const ENDED_ROOM_TTL_SECONDS = 24 * 60 * 60;
 const PLAYBACK_RATES = new Set([0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]);
@@ -28,6 +29,29 @@ function hasMemberSession(room, userId, token, includeEnded = false) {
   return includeEnded && room.status === "ended" && room.endedMembers?.[userId] === token;
 }
 const sessionFrom = (req) => req.body?.sessionToken || req.headers?.["x-syncplay-session"] || "";
+
+function normalizePlaybackControl(room) {
+  const previousControllerId = room.activePlaybackControllerId || room.playbackControllers?.[0] || room.hostId;
+  const version = Number(room.playbackControlVersion);
+  room.playbackControlVersion = Number.isSafeInteger(version) && version >= 0 ? version : 0;
+  const controllerExists = room.participants?.some((participant) => participant.id === previousControllerId);
+  room.activePlaybackControllerId = controllerExists ? previousControllerId : room.hostId;
+  if (!controllerExists && previousControllerId !== room.hostId)
+    room.playbackControlVersion += 1;
+  room.playbackControllers = room.activePlaybackControllerId === room.hostId
+    ? []
+    : [room.activePlaybackControllerId];
+  return room.activePlaybackControllerId;
+}
+
+function returnPlaybackControlToHost(room) {
+  normalizePlaybackControl(room);
+  if (room.activePlaybackControllerId === room.hostId) return false;
+  room.activePlaybackControllerId = room.hostId;
+  room.playbackControllers = [];
+  room.playbackControlVersion += 1;
+  return true;
+}
 
 async function redis(command) {
   const url = process.env.UPSTASH_REDIS_REST_URL,
@@ -126,6 +150,7 @@ async function readRoom(roomId) {
       : null;
   if (room) {
     room.status ||= "active";
+    normalizePlaybackControl(room);
     room.playback ||= emptyPlayback();
     room.playback.playbackRate = PLAYBACK_RATES.has(Number(room.playback.playbackRate))
       ? Number(room.playback.playbackRate)
@@ -195,10 +220,31 @@ export async function writePlaybackRoom(room, expectedRevision) {
   const ttl = room.ownerId ? OWNER_ROOM_TTL_SECONDS : 86400;
   const committed = await redis([
     "EVAL",
-    "local raw = redis.call('get', KEYS[1]); if not raw then return 0 end; local room = cjson.decode(raw); local revision = 0; if type(room.playback) == 'table' then revision = tonumber(room.playback.revision or 0) or 0 end; if revision ~= tonumber(ARGV[1]) then return 0 end; redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1",
+    "local raw = redis.call('get', KEYS[1]); if not raw then return 0 end; local room = cjson.decode(raw); if room.status == 'ended' then return 0 end; local revision = 0; if type(room.playback) == 'table' then revision = tonumber(room.playback.revision or 0) or 0 end; local controlVersion = tonumber(room.playbackControlVersion or 0) or 0; if revision ~= tonumber(ARGV[1]) or controlVersion ~= tonumber(ARGV[2]) then return 0 end; redis.call('set', KEYS[1], ARGV[3], 'EX', ARGV[4]); return 1",
     1,
     `syncplay:room:${room.id}`,
     expectedRevision,
+    Number(room.playbackControlVersion) || 0,
+    JSON.stringify(room),
+    ttl,
+  ]);
+  if (Number(committed) !== 1) return false;
+  memory.set(room.id, room);
+  return true;
+}
+export async function writeControlRoom(room, expectedControlVersion, expectedPlaybackRevision) {
+  if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN) {
+    await writeRoom(room);
+    return true;
+  }
+  const ttl = room.ownerId ? OWNER_ROOM_TTL_SECONDS : 86400;
+  const committed = await redis([
+    "EVAL",
+    "local raw = redis.call('get', KEYS[1]); if not raw then return 0 end; local current = cjson.decode(raw); if current.status == 'ended' then return 0 end; local version = tonumber(current.playbackControlVersion or 0) or 0; local revision = 0; if type(current.playback) == 'table' then revision = tonumber(current.playback.revision or 0) or 0 end; if version ~= tonumber(ARGV[1]) or revision ~= tonumber(ARGV[2]) then return 0 end; redis.call('set', KEYS[1], ARGV[3], 'EX', ARGV[4]); return 1",
+    1,
+    `syncplay:room:${room.id}`,
+    expectedControlVersion,
+    expectedPlaybackRevision,
     JSON.stringify(room),
     ttl,
   ]);
@@ -235,6 +281,7 @@ function removeParticipant(room, userId) {
   room.participants = room.participants.filter((p) => p.id !== userId);
   room.playbackControllers = (room.playbackControllers || []).filter((id) => id !== userId);
   room.participants = room.participants.map((p) => ({ ...p, isHost: p.id === room.hostId }));
+  normalizePlaybackControl(room);
   return departed;
 }
 async function announceDepartures(roomId, participants) {
@@ -264,6 +311,7 @@ function json(res, status, data) {
   res.status(status).json(data);
 }
 function publicRoom(room) {
+  normalizePlaybackControl(room);
   const { ownerId, joinRequests, ...visibleRoom } = room;
   visibleRoom.participants = (visibleRoom.participants || []).map(({ sessionToken, ...participant }) => participant);
   delete visibleRoom.endedMembers;
@@ -354,8 +402,6 @@ export default async function handler(req, res) {
     }
     if (lockKey) releaseLock = await acquireLock(lockKey);
     if (parts[0] === 'youtube' && parts[1] === 'search' && method === 'GET') {
-      const apiKey = process.env.YOUTUBE_API_KEY;
-      if (!apiKey) return json(res, 503, { error: 'YouTube search is not configured. Add YOUTUBE_API_KEY to the server environment.' });
       const query = clean(req.query.q, 100);
       const relatedVideoId = String(req.query.relatedToVideoId || '');
       if (!query) return json(res, 400, { error: 'Enter a search query or choose a video for recommendations.' });
@@ -368,10 +414,15 @@ export default async function handler(req, res) {
       if (!searchRoom || !searchRoom.participants.some((participant) => participant.id === userId) ||
           !hasMemberSession(searchRoom, userId, sessionFrom(req)))
         return json(res, 403, { error: 'Join the room before searching for videos.' });
-      const activeControllerId = searchRoom.playbackControllers?.[0] || "";
-      const canSearch = userId === searchRoom.hostId || userId === activeControllerId;
-      if (!canSearch)
-        return json(res, 403, { error: 'The host has not granted you playback access.' });
+      normalizePlaybackControl(searchRoom);
+      const activeControllerId = searchRoom.activePlaybackControllerId;
+      const controlVersion = Number(req.query.playbackControlVersion);
+      if (!Number.isSafeInteger(controlVersion) || controlVersion !== searchRoom.playbackControlVersion)
+        return json(res, 409, { error: "Playback control changed. Refresh the room and try again.", playbackControlVersion: searchRoom.playbackControlVersion });
+      if (userId !== activeControllerId)
+        return json(res, 403, { error: "Only the active playback controller can search for videos." });
+      const apiKey = process.env.YOUTUBE_API_KEY;
+      if (!apiKey) return json(res, 503, { error: 'YouTube search is not configured. Add YOUTUBE_API_KEY to the server environment.' });
       const pageToken = String(req.query.pageToken || '').slice(0, 300);
       const cacheKey = relatedVideoId
         ? `syncplay:related:${relatedVideoId}:${pageToken || 'first'}`
@@ -452,6 +503,7 @@ export default async function handler(req, res) {
             owner.seenAt = now;
             owner.sessionToken ||= newSessionToken();
             existingRoom.hostId = owner.id;
+            normalizePlaybackControl(existingRoom);
             existingRoom.participants = existingRoom.participants.map(
               (participant) => ({
                 ...participant,
@@ -479,6 +531,8 @@ export default async function handler(req, res) {
           ownerId: ownerId || null,
           status: "active",
           hostId: userId,
+          activePlaybackControllerId: userId,
+          playbackControlVersion: 0,
           participants: [{ id: userId, name: hostName, isHost: true, seenAt: Date.now(), sessionToken: newSessionToken() }],
           playbackControllers: [],
           joinRequests: {},
@@ -516,6 +570,7 @@ export default async function handler(req, res) {
         room.playbackControllers = (room.playbackControllers || []).filter((memberId) => !legacyGuestIds.has(memberId));
         room.joinRequests = Object.fromEntries(Object.entries(room.joinRequests || {})
           .filter(([, memberId]) => !legacyGuestIds.has(memberId)));
+        if (legacyGuestIds.has(room.activePlaybackControllerId)) returnPlaybackControlToHost(room);
       }
       const joinRequestId = clean(req.body?.joinRequestId, 64);
       if (!/^[a-zA-Z0-9_-]{16,64}$/.test(joinRequestId))
@@ -705,6 +760,12 @@ export default async function handler(req, res) {
       const departed = pruneParticipants(room);
       const rosterChanged = originalRoster !== room.participants.map((participant) => participant.id).join(",");
       if (presenceChanged || departed.length || rosterChanged) {
+        normalizePlaybackControl(room);
+        if (room.activePlaybackControllerId !== room.hostId) {
+          const activeController = room.participants.find((person) => person.id === room.activePlaybackControllerId);
+          if (!activeController || Date.now() - Number(activeController.seenAt || 0) >= CONTROLLER_PRESENCE_TIMEOUT_MS)
+            returnPlaybackControlToHost(room);
+        }
         await writeRoom(room);
         await announceDepartures(roomId, departed);
       }
@@ -734,18 +795,46 @@ export default async function handler(req, res) {
     }
     if (parts[2] === "controllers" && method === "POST") {
       if (req.body?.userId !== room.hostId || !hasMemberSession(room, room.hostId, sessionFrom(req)))
-        return json(res, 403, { error: "Only the host can grant playback access." });
-      const targetUserId = String(req.body?.targetUserId || "");
-      if (!room.participants.some((participant) => participant.id === targetUserId))
+        return json(res, 403, { error: "Only the host can change playback control." });
+      normalizePlaybackControl(room);
+      const targetUserId = String(req.body?.targetUserId || room.hostId);
+      if (Number(req.body?.baseControlVersion) !== room.playbackControlVersion)
+        return json(res, 409, {
+          error: "Playback control changed. Refresh the room before transferring control.",
+          activePlaybackControllerId: room.activePlaybackControllerId,
+          playbackControllers: room.playbackControllers,
+          playbackControlVersion: room.playbackControlVersion,
+        });
+      if (targetUserId !== room.hostId && !room.participants.some((participant) => participant.id === targetUserId))
         return json(res, 404, { error: "That member is no longer in the room." });
-      if (targetUserId === room.hostId)
-        return json(res, 400, { error: "The host already has playback access." });
-      const controllers = room.playbackControllers || [];
-      room.playbackControllers = req.body?.allowed
-        ? [targetUserId]
-        : controllers.filter((id) => id !== targetUserId);
-      await writeRoom(room);
-      return json(res, 200, { ok: true, playbackControllers: room.playbackControllers });
+      if (targetUserId === room.activePlaybackControllerId)
+        return json(res, 200, {
+          ok: true,
+          activePlaybackControllerId: room.activePlaybackControllerId,
+          playbackControllers: room.playbackControllers,
+          playbackControlVersion: room.playbackControlVersion,
+        });
+      const previousVersion = room.playbackControlVersion;
+      const previousPlaybackRevision = Number(room.playback?.revision) || 0;
+      room.activePlaybackControllerId = targetUserId;
+      room.playbackControllers = targetUserId === room.hostId ? [] : [targetUserId];
+      room.playbackControlVersion = previousVersion + 1;
+      const committed = await writeControlRoom(room, previousVersion, previousPlaybackRevision);
+      if (!committed) {
+        const latest = await readRoom(roomId) || room;
+        return json(res, 409, {
+          error: "Playback control changed during transfer. The latest controller was restored.",
+          activePlaybackControllerId: latest.activePlaybackControllerId,
+          playbackControllers: latest.playbackControllers,
+          playbackControlVersion: latest.playbackControlVersion,
+        });
+      }
+      return json(res, 200, {
+        ok: true,
+        activePlaybackControllerId: room.activePlaybackControllerId,
+        playbackControllers: room.playbackControllers,
+        playbackControlVersion: room.playbackControlVersion,
+      });
     }
     if (parts[2] === "playback" && method === "POST") {
       const userId = String(req.body?.userId || "");
@@ -753,10 +842,18 @@ export default async function handler(req, res) {
         return json(res, 403, { error: "Join this room before controlling playback." });
       if (!hasMemberSession(room, userId, sessionFrom(req)))
         return json(res, 403, { error: "Room session validation failed." });
-      const activeControllerId = room.playbackControllers?.[0] || "";
-      const canControl = userId === room.hostId || userId === activeControllerId;
-      if (!canControl)
-        return json(res, 403, { error: "The host has not granted you playback access." });
+      normalizePlaybackControl(room);
+      const baseControlVersion = Number(req.body?.playbackControlVersion);
+      if (!Number.isSafeInteger(baseControlVersion) || baseControlVersion !== room.playbackControlVersion)
+        return json(res, 409, {
+          error: "Playback control changed. This command is no longer authorized.",
+          playback: publicPlayback(room.playback || emptyPlayback()),
+          activePlaybackControllerId: room.activePlaybackControllerId,
+          playbackControlVersion: room.playbackControlVersion,
+          serverNow: Date.now(),
+        });
+      if (userId !== room.activePlaybackControllerId)
+        return json(res, 403, { error: "Only the active playback controller can control playback." });
       const videoId = req.body?.videoId || null;
       if (videoId && !/^[\w-]{11}$/.test(videoId))
         return json(res, 400, { error: "Invalid YouTube video ID." });

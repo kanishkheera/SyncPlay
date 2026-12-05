@@ -313,6 +313,7 @@ function useRoom() {
         body: JSON.stringify({
           userId: activeRoom.userId,
           sessionToken: localStorage.getItem(`syncplay-session-${activeRoom.id}`) || "",
+          playbackControlVersion: activeRoom.playbackControlVersion || 0,
           baseRevision: currentPlayback.revision || 0,
           baseSessionVersion: currentPlayback.sessionVersion || 0,
           sessionId: currentPlayback.sessionId || "",
@@ -466,8 +467,12 @@ export default function App() {
   const roomRef = useRef(room);
   roomRef.current = room;
   const isHost = !!room && !!room.userId && room.userId === room.hostId;
-  const activeControllerId = room?.playbackControllers?.[0] || "";
-  const canControl = isHost || (!!activeControllerId && room?.userId === activeControllerId);
+  const activeControllerId = room?.activePlaybackControllerId || room?.playbackControllers?.[0] || room?.hostId || "";
+  const playbackControlVersion = Number(room?.playbackControlVersion) || 0;
+  const activeControllerName = room?.participants?.find((person) => person.id === activeControllerId)?.name || "the host";
+  const uniqueParticipants = [...new Map((room?.participants || []).filter((person) => person?.id).map((person) => [person.id, person])).values()];
+  const flaggedMemberCount = uniqueParticipants.filter((person) => person.flagged === true).length;
+  const canControl = !!room?.userId && room.userId === activeControllerId;
   const canControlRef = useRef(canControl);
   canControlRef.current = canControl;
   const notify = (text) => {
@@ -729,6 +734,13 @@ export default function App() {
       setPlayerReady(false);
     };
   }, [room?.id]);
+
+  useEffect(() => {
+    const iframe = playerRef.current?.getIframe?.();
+    if (!iframe) return;
+    iframe.tabIndex = canControl ? 0 : -1;
+    iframe.setAttribute("aria-label", canControl ? "Shared video player controls" : "Shared video player, playback controlled by another member");
+  }, [canControl, playerReady]);
 
   useEffect(() => {
     if (!playerReady || !room?.id) return undefined;
@@ -1125,18 +1137,38 @@ export default function App() {
       notify(`Room code: ${room.id}`);
     }
   };
-  const togglePlaybackAccess = async (targetUserId, allowed) => {
+  const setPlaybackController = async (targetUserId) => {
     if (!isHost || !room) return;
     try {
       const result = await request(`rooms/${room.id}/controllers`, {
         method: "POST",
-        body: JSON.stringify({ userId: room.userId, sessionToken: localStorage.getItem(`syncplay-session-${room.id}`) || "", targetUserId, allowed }),
+        body: JSON.stringify({
+          userId: room.userId,
+          sessionToken: localStorage.getItem(`syncplay-session-${room.id}`) || "",
+          targetUserId,
+          baseControlVersion: room.playbackControlVersion || 0,
+        }),
       });
       setRoom((current) => current?.id === room.id
-        ? { ...current, playbackControllers: result.playbackControllers || [] }
+        ? {
+            ...current,
+            activePlaybackControllerId: result.activePlaybackControllerId,
+            playbackControllers: result.playbackControllers || [],
+            playbackControlVersion: result.playbackControlVersion,
+          }
         : current);
-      notify(allowed ? "Playback access granted." : "Playback access revoked.");
+      notify(targetUserId === room.hostId ? "Playback control reclaimed." : "Playback control transferred.");
     } catch (error) {
+      if (error.data?.activePlaybackControllerId) {
+        setRoom((current) => current?.id === room.id
+          ? {
+              ...current,
+              activePlaybackControllerId: error.data.activePlaybackControllerId,
+              playbackControllers: error.data.playbackControllers || [],
+              playbackControlVersion: error.data.playbackControlVersion,
+            }
+          : current);
+      }
       notify(error.message);
     }
   };
@@ -1231,6 +1263,7 @@ export default function App() {
             )}
             <div className="video-wrap">
               <div className="yt-mount" ref={playerMountRef} />
+              {state?.videoId && !canControl && <div className="player-control-shield" aria-hidden="true" />}
               {!state?.videoId && (
                 <div className="empty-player">
                   <div className="play-orb">▶</div>
@@ -1242,7 +1275,7 @@ export default function App() {
               )}
             </div>
             {!isMobilePortrait && <div className={`landscape-search-panel${mobilePanelTab === "search" ? " mobile-panel-active" : ""}`}>
-              <VideoSearch
+              {canControl ? <VideoSearch
                 canControl={canControl}
                 playerReady={playerReady}
                 isHost={isHost}
@@ -1251,8 +1284,9 @@ export default function App() {
                 roomId={room.id}
                 userId={room.userId}
                 sessionToken={localStorage.getItem(`syncplay-session-${room.id}`) || ""}
+                playbackControlVersion={playbackControlVersion}
                 onPlay={playVideo}
-              />
+              /> : <div className="search-access-note">Search and video controls are with {activeControllerName}.</div>}
             </div>}
             <div className="now-playing">
               <div className="track-meta">
@@ -1263,7 +1297,7 @@ export default function App() {
                   {room
                     ? !room.hostId
                       ? "The host left · playback stopped"
-                      : `Connected to room ${room.id}${isHost ? activeControllerId ? " · Playback control delegated" : " · You are the host" : canControl ? " · Playback control granted" : " · Watching the host"}`
+                      : `Connected to room ${room.id}${canControl ? isHost ? " · You control playback" : " · Playback control granted" : ` · ${activeControllerName} controls playback`}`
                     : "Create or join a room to start"}
                 </div>
               </div>
@@ -1294,8 +1328,11 @@ export default function App() {
                     setMobileSidebarOpen(true);
                   }}
                   aria-pressed={mobilePanelTab === "people"}
+                  data-flagged-count={flaggedMemberCount}
+                  aria-label={`Members (${uniqueParticipants.length})${flaggedMemberCount ? `, ${flaggedMemberCount} flagged` : ""}`}
                 >
-                  ☷ <span>Listeners · {room.participants?.length || 0}</span>
+                  <span aria-hidden="true">☷</span><span>Members · {uniqueParticipants.length}</span>
+                  {flaggedMemberCount > 0 && <i className="mobile-flagged-badge" aria-label={`${flaggedMemberCount} flagged members`}>{flaggedMemberCount}</i>}
                 </button>
                 <button
                   onClick={() => {
@@ -1321,7 +1358,7 @@ export default function App() {
           <aside className={`side${mobileSidebarOpen ? " mobile-open" : ""}${mobilePanelTab === "chat" ? " mobile-chat-open" : ""}`}>
             <div className="landscape-feature-tabs" aria-label="Room features">
               <button type="button" aria-label="Search videos" aria-pressed={mobilePanelTab === "search"} onClick={() => selectRoomTab("search")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg></button>
-              <button type="button" aria-label="Listeners" aria-pressed={mobilePanelTab === "people"} onClick={() => selectRoomTab("people")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19v-1.4a5.5 5.5 0 0 1 11 0V19M16 5.5a3.1 3.1 0 0 1 0 6M17 14a4.5 4.5 0 0 1 3.5 4.4V19"/></svg></button>
+              <button type="button" className="members-nav-button" aria-label={`Members (${uniqueParticipants.length})${flaggedMemberCount ? `, ${flaggedMemberCount} flagged` : ""}`} data-flagged-count={flaggedMemberCount} aria-pressed={mobilePanelTab === "people"} onClick={() => selectRoomTab("people")}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19v-1.4a5.5 5.5 0 0 1 11 0V19M16 5.5a3.1 3.1 0 0 1 0 6M17 14a4.5 4.5 0 0 1 3.5 4.4V19"/></svg><span className="members-total">{uniqueParticipants.length}</span>{flaggedMemberCount > 0 && <i className="flagged-member-badge">{flaggedMemberCount}</i>}</button>
               <button type="button" aria-label={unreadCount ? `Room chat, ${unreadCount} unread messages` : "Room chat"} aria-pressed={mobilePanelTab === "chat"} onClick={() => selectRoomTab("chat")}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3v-14Z"/><path d="M8 9h8M8 13h5"/></svg>{unreadCount > 0 && <i className="landscape-unread-badge">{unreadCount > 99 ? "99+" : unreadCount}</i>}</button>
               <button type="button" className="landscape-room-code" onClick={copyRoomCode} aria-label="Copy room code">{room?.id}</button>
               <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
@@ -1330,7 +1367,7 @@ export default function App() {
             </div>
             {isMobilePortrait && (
               <div className="portrait-shared-content">
-                {mobilePanelTab === "search" && <VideoSearch
+                {mobilePanelTab === "search" && (canControl ? <VideoSearch
                   canControl={canControl}
                   playerReady={playerReady}
                   isHost={isHost}
@@ -1339,16 +1376,18 @@ export default function App() {
                   roomId={room.id}
                   userId={room.userId}
                   sessionToken={localStorage.getItem(`syncplay-session-${room.id}`) || ""}
+                  playbackControlVersion={playbackControlVersion}
                   onPlay={playVideo}
-                />}
+                /> : <div className="search-access-note">Search and video controls are with {activeControllerName}.</div>)}
                 {mobilePanelTab === "people" && <RoomPanel
                   room={room?.id}
                   hostLeft={!!room && !room.hostId}
-                  people={room?.participants || []}
+                  people={uniqueParticipants}
                   isHost={isHost}
                   exitLabel={isHost ? "End Room" : "Leave room"}
+                  activePlaybackControllerId={activeControllerId}
                   playbackControllers={room?.playbackControllers || []}
-                  onTogglePlaybackAccess={togglePlaybackAccess}
+                  onSetPlaybackController={setPlaybackController}
                   onCopy={copyInvite}
                   onLeave={leaveRoom}
                   joinOpen={joinOpen}
@@ -1385,11 +1424,12 @@ export default function App() {
             {!isMobilePortrait && <RoomPanel
               room={room?.id}
               hostLeft={!!room && !room.hostId}
-              people={room?.participants || []}
+              people={uniqueParticipants}
               isHost={isHost}
               exitLabel={isHost ? "End Room" : "Leave room"}
+              activePlaybackControllerId={activeControllerId}
               playbackControllers={room?.playbackControllers || []}
-              onTogglePlaybackAccess={togglePlaybackAccess}
+              onSetPlaybackController={setPlaybackController}
               onCopy={copyInvite}
               onLeave={leaveRoom}
               joinOpen={joinOpen}

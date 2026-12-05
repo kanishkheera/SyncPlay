@@ -11,7 +11,7 @@ const writeStorage = (key, value) => {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Storage unavailable or full. */ }
 };
 
-export default function VideoSearch({ canControl, playerReady = true, isHost, currentVideoId, currentVideoTitle, roomId, userId, sessionToken, onPlay }) {
+export default function VideoSearch({ canControl, playerReady = true, isHost, currentVideoId, currentVideoTitle, roomId, userId, sessionToken, playbackControlVersion = 0, onPlay }) {
   const [query, setQuery] = useState("");
   const [videos, setVideos] = useState([]);
   const [nextPageToken, setNextPageToken] = useState("");
@@ -31,6 +31,7 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
     if (mode.type === "related") params.set("relatedToVideoId", mode.videoId);
     params.set("roomId", roomId);
     params.set("userId", userId);
+    params.set("playbackControlVersion", String(playbackControlVersion));
     if (pageToken) params.set("pageToken", pageToken);
     const cache = readStorage(CACHE_KEY, {});
     const cacheKey = `${mode.type}:${mode.type === "related" ? mode.videoId : mode.query.toLocaleLowerCase()}:${pageToken || "first"}`;
@@ -94,7 +95,7 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
     return () => {
       requestId.current++;
     };
-  }, [canControl, currentVideoId, currentVideoTitle]);
+  }, [canControl, currentVideoId, currentVideoTitle, playbackControlVersion]);
 
   const search = (event) => {
     event.preventDefault();

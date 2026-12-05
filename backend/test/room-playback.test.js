@@ -1,6 +1,6 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import handler, { writePlaybackRoom } from "../api/[...route].js";
+import handler, { writeControlRoom, writePlaybackRoom } from "../api/[...route].js";
 
 const originalUpstashUrl = process.env.UPSTASH_REDIS_REST_URL;
 const originalUpstashToken = process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -35,6 +35,8 @@ async function call(method, route, { body = {}, query = {} } = {}) {
     const userId = requestQuery.userId || requestBody.userId;
     if (userId) requestHeaders["x-syncplay-session"] = sessions.get(userId) || "";
   }
+  if (route === "youtube/search" && requestQuery.roomId && requestQuery.userId)
+    requestHeaders["x-syncplay-session"] = sessions.get(requestQuery.userId) || "";
   const headers = {};
   let statusCode = 200;
   let payload;
@@ -79,6 +81,7 @@ function playbackBody(userId, clientId, clientSequence, playback, extras = {}) {
     sessionId: playback.sessionId,
     baseRevision: playback.revision,
     baseSessionVersion: playback.sessionVersion,
+    playbackControlVersion: 0,
     ...extras,
   };
 }
@@ -172,6 +175,10 @@ test("a guest can leave without removing the host or another guest", async () =>
 test("only the host can atomically end a room and ended rooms reject join, reconnect, and playback", async () => {
   const { roomId, hostId } = await createRoom();
   const guest = await call("POST", "rooms/join", { body: { name: "Guest", roomId } });
+  const control = await call("POST", `rooms/${roomId}/controllers`, {
+    body: { userId: hostId, targetUserId: guest.payload.userId, baseControlVersion: 0 },
+  });
+  assert.equal(control.statusCode, 200);
   const denied = await call("POST", `rooms/${roomId}/end`, { body: { userId: guest.payload.userId } });
   assert.equal(denied.statusCode, 403);
 
@@ -397,37 +404,85 @@ test("a new video session invalidates delayed actions from the previous video", 
   assert.equal(finalState.sessionId, "session-bravo-0002");
 });
 
-test("the host retains playback authority when a listener has delegated access", async () => {
+test("playback control is exclusive, protects search, and supports explicit host reclaim", async () => {
   const { roomId, hostId } = await createRoom();
   const joined = await call("POST", "rooms/join", { body: { name: "Guest", roomId } });
+  const listener = await call("POST", "rooms/join", { body: { name: "Listener", roomId } });
   const guestId = joined.payload.userId;
-  await call("POST", `rooms/${roomId}/controllers`, {
-    body: { userId: hostId, targetUserId: guestId, allowed: true },
+  const initial = (await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } })).payload.room;
+  assert.equal(initial.activePlaybackControllerId, hostId);
+  assert.equal(initial.playbackControlVersion, 0);
+  const initialHostSearch = await call("GET", "youtube/search", { query: {
+    roomId, userId: hostId, q: "test", playbackControlVersion: 0,
+  } });
+  assert.equal(initialHostSearch.statusCode, 503); // Host passed authorization; the test environment has no YouTube API key.
+  const transfer = await call("POST", `rooms/${roomId}/controllers`, {
+    body: { userId: hostId, targetUserId: guestId, baseControlVersion: 0 },
   });
+  assert.equal(transfer.statusCode, 200);
+  assert.equal(transfer.payload.activePlaybackControllerId, guestId);
+  assert.equal(transfer.payload.playbackControlVersion, 1);
+  assert.equal((await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } })).payload.room.participants.find((person) => person.id === guestId).isHost, false);
+  const hostSearch = await call("GET", "youtube/search", { query: {
+    roomId, userId: hostId, q: "test", playbackControlVersion: 1,
+  } });
+  assert.equal(hostSearch.statusCode, 403);
+  const guestSearch = await call("GET", "youtube/search", { query: {
+    roomId, userId: guestId, q: "test", playbackControlVersion: 1,
+  } });
+  assert.equal(guestSearch.statusCode, 503); // Authorized; this test environment has no YouTube API key.
+  const otherGuestSearch = await call("GET", "youtube/search", { query: {
+    roomId, userId: listener.payload.userId, q: "test", playbackControlVersion: 1,
+  } });
+  assert.equal(otherGuestSearch.statusCode, 403);
   const state = (await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } })).payload.room.playback;
   const guestPlay = await call("POST", `rooms/${roomId}/playback`, {
     body: playbackBody(guestId, "guest-tab-identity", 1, state, {
       action: "select", videoId: "abcdefghijk", sessionId: "session-guest-0001",
+      playbackControlVersion: 1,
     }),
   });
   assert.equal(guestPlay.statusCode, 200);
   const hostPause = await call("POST", `rooms/${roomId}/playback`, {
     body: playbackBody(hostId, "host-tab-identity", 1, guestPlay.payload.playback, {
-      action: "pause", playing: false,
+      action: "pause", playing: false, playbackControlVersion: 1,
     }),
   });
-  assert.equal(hostPause.statusCode, 200);
-  assert.equal(hostPause.payload.playback.playing, false);
+  assert.equal(hostPause.statusCode, 403);
+  const listenerPlay = await call("POST", `rooms/${roomId}/playback`, {
+    body: playbackBody(listener.payload.userId, "listener-tab-identity", 1, guestPlay.payload.playback, {
+      action: "pause", playing: false, playbackControlVersion: 1,
+    }),
+  });
+  assert.equal(listenerPlay.statusCode, 403);
+  const staleGuestPlay = await call("POST", `rooms/${roomId}/playback`, {
+    body: playbackBody(guestId, "guest-tab-identity", 2, guestPlay.payload.playback, {
+      action: "pause", playing: false, playbackControlVersion: 0,
+    }),
+  });
+  assert.equal(staleGuestPlay.statusCode, 409);
+  const reclaimed = await call("POST", `rooms/${roomId}/controllers`, {
+    body: { userId: hostId, targetUserId: hostId, baseControlVersion: 1 },
+  });
+  assert.equal(reclaimed.statusCode, 200);
+  assert.equal(reclaimed.payload.activePlaybackControllerId, hostId);
+  assert.equal(reclaimed.payload.playbackControlVersion, 2);
+  const hostCanControlAgain = await call("POST", `rooms/${roomId}/playback`, {
+    body: playbackBody(hostId, "host-tab-identity", 1, guestPlay.payload.playback, {
+      action: "pause", playing: false, playbackControlVersion: 2,
+    }),
+  });
+  assert.equal(hostCanControlAgain.statusCode, 200);
   const roles = await call("GET", `rooms/${roomId}/state`, { query: { userId: guestId } });
   assert.equal(roles.payload.room.participants.find((person) => person.id === guestId).isHost, false);
 });
 
-test("simultaneous authorized video changes cannot replace a newer committed session", async () => {
+test("only the active controller can change video when host and guest race", async () => {
   const { roomId, hostId } = await createRoom();
   const joined = await call("POST", "rooms/join", { body: { name: "Guest", roomId } });
   const guestId = joined.payload.userId;
   await call("POST", `rooms/${roomId}/controllers`, {
-    body: { userId: hostId, targetUserId: guestId, allowed: true },
+    body: { userId: hostId, targetUserId: guestId, baseControlVersion: 0 },
   });
   const initial = (await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } })).payload.room.playback;
   const [hostSelect, guestSelect] = await Promise.all([
@@ -439,13 +494,59 @@ test("simultaneous authorized video changes cannot replace a newer committed ses
     call("POST", `rooms/${roomId}/playback`, {
       body: playbackBody(guestId, "guest-tab-identity", 1, initial, {
         action: "select", videoId: "zyxwvutsrqp", sessionId: "session-guest-0001",
+        playbackControlVersion: 1,
       }),
     }),
   ]);
-  assert.deepEqual([hostSelect.statusCode, guestSelect.statusCode].sort(), [200, 409]);
+  assert.equal(hostSelect.statusCode, 409);
+  assert.equal(guestSelect.statusCode, 200);
   const latest = (await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } })).payload.room.playback;
   assert.ok(["abcdefghijk", "zyxwvutsrqp"].includes(latest.videoId));
   assert.equal(latest.revision, 1);
+});
+
+test("simultaneous controller transfers use the version to elect one exclusive controller", async () => {
+  const { roomId, hostId } = await createRoom();
+  const guestA = await call("POST", "rooms/join", { body: { name: "A", roomId } });
+  const guestB = await call("POST", "rooms/join", { body: { name: "B", roomId } });
+  const transfers = await Promise.all([
+    call("POST", `rooms/${roomId}/controllers`, { body: { userId: hostId, targetUserId: guestA.payload.userId, baseControlVersion: 0 } }),
+    call("POST", `rooms/${roomId}/controllers`, { body: { userId: hostId, targetUserId: guestB.payload.userId, baseControlVersion: 0 } }),
+  ]);
+  assert.deepEqual(transfers.map((response) => response.statusCode).sort(), [200, 409]);
+  const room = (await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } })).payload.room;
+  assert.equal(room.playbackControlVersion, 1);
+  assert.ok([guestA.payload.userId, guestB.payload.userId].includes(room.activePlaybackControllerId));
+  assert.equal(room.playbackControllers.length, 1);
+});
+
+test("leaving playback controller returns exclusive control to the host", async () => {
+  const { roomId, hostId } = await createRoom();
+  const guest = await call("POST", "rooms/join", { body: { name: "Guest", roomId } });
+  await call("POST", `rooms/${roomId}/controllers`, { body: { userId: hostId, targetUserId: guest.payload.userId, baseControlVersion: 0 } });
+  const left = await call("POST", `rooms/${roomId}/leave`, { body: { userId: guest.payload.userId } });
+  assert.equal(left.statusCode, 200);
+  const room = (await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } })).payload.room;
+  assert.equal(room.activePlaybackControllerId, hostId);
+  assert.equal(room.playbackControlVersion, 2);
+  assert.deepEqual(room.playbackControllers, []);
+});
+
+test("a stale delegated controller returns to the host after presence timeout", async () => {
+  const { roomId, hostId } = await createRoom();
+  const guest = await call("POST", "rooms/join", { body: { name: "Guest", roomId } });
+  await call("POST", `rooms/${roomId}/controllers`, { body: { userId: hostId, targetUserId: guest.payload.userId, baseControlVersion: 0 } });
+  const storedRoom = globalThis.__syncplayRooms.get(roomId);
+  storedRoom.participants.forEach((person) => { person.seenAt = Date.now() - 120_000; });
+  const heartbeat = await call("POST", `rooms/${roomId}/heartbeat`, { body: { userId: hostId } });
+  assert.equal(heartbeat.statusCode, 200);
+  const room = (await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } })).payload.room;
+  assert.equal(room.activePlaybackControllerId, hostId);
+  assert.equal(room.playbackControlVersion, 2);
+  const guestAction = await call("POST", `rooms/${roomId}/playback`, {
+    body: playbackBody(guest.payload.userId, "guest-tab-identity", 1, room.playback, { playbackControlVersion: 1 }),
+  });
+  assert.equal(guestAction.statusCode, 409);
 });
 
 test("Upstash playback compare-and-write commits only one command at a revision", async () => {
@@ -458,12 +559,12 @@ test("Upstash playback compare-and-write commits only one command at a revision"
   process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
   redisData.set(redisPlaybackKey, JSON.stringify({ playback: { revision: 4 } }));
   globalThis.fetch = async (_url, options) => {
-    const [command, script, _keys, key, expectedRevision, roomJson] = JSON.parse(options.body);
+    const [command, script, _keys, key, expectedRevision, expectedControlVersion, roomJson] = JSON.parse(options.body);
     let result;
     if (command === "EVAL" && script.includes("local raw =")) {
       assert.match(script, /type\(room\.playback\) == 'table'/);
       const current = JSON.parse(redisData.get(key) || "null");
-      if (!current || Number(current.playback?.revision || 0) !== Number(expectedRevision)) result = 0;
+      if (!current || current.status === "ended" || Number(current.playback?.revision || 0) !== Number(expectedRevision) || Number(current.playbackControlVersion || 0) !== Number(expectedControlVersion)) result = 0;
       else {
         redisData.set(key, roomJson);
         result = 1;
@@ -482,12 +583,57 @@ test("Upstash playback compare-and-write commits only one command at a revision"
     ]);
     assert.deepEqual(results.sort(), [false, true]);
     assert.equal(JSON.parse(redisData.get(redisPlaybackKey)).playback.revision, 5);
+    redisData.set(redisPlaybackKey, JSON.stringify({ status: "ended", playbackControlVersion: 0, playback: { revision: 5 } }));
+    assert.equal(await writePlaybackRoom({ id: "atomic-test", playbackControlVersion: 0, playback: { revision: 6 } }, 5), false);
+    assert.equal(JSON.parse(redisData.get(redisPlaybackKey)).status, "ended");
     const legacyKey = "syncplay:room:legacy-null-playback";
     redisData.set(legacyKey, JSON.stringify({ playback: null }));
     assert.equal(await writePlaybackRoom({
       id: "legacy-null-playback",
       playback: { revision: 1, videoId: "abcdefghijk" },
     }, 0), true);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+    else process.env.UPSTASH_REDIS_REST_URL = previousUrl;
+    if (previousToken === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    else process.env.UPSTASH_REDIS_REST_TOKEN = previousToken;
+  }
+});
+
+test("Upstash control transfer compare-and-write preserves newer playback revisions", async () => {
+  const previousUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const previousToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const previousFetch = globalThis.fetch;
+  const redisData = new Map();
+  const key = "syncplay:room:control-atomic-test";
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis-control.test";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  redisData.set(key, JSON.stringify({ playbackControlVersion: 3, playback: { revision: 8 }, hostId: "h" }));
+  globalThis.fetch = async (_url, options) => {
+    const [command, script, _keys, redisKey, expectedVersion, expectedRevision, roomJson] = JSON.parse(options.body);
+    assert.equal(command, "EVAL");
+    assert.match(script, /revision ~= tonumber\(ARGV\[2\]\)/);
+    assert.match(script, /current\.status == 'ended'/);
+    const current = JSON.parse(redisData.get(redisKey) || "null");
+    const result = !current || current.status === "ended" || current.playbackControlVersion !== Number(expectedVersion) || current.playback.revision !== Number(expectedRevision)
+      ? 0
+      : (redisData.set(redisKey, roomJson), 1);
+    return { ok: true, json: async () => ({ result }) };
+  };
+  try {
+    const staleTransfer = { id: "control-atomic-test", playbackControlVersion: 4, hostId: "h", activePlaybackControllerId: "g", playback: { revision: 7, videoId: "abcdefghijk" } };
+    assert.equal(await writeControlRoom(staleTransfer, 3, 7), false);
+    assert.equal(JSON.parse(redisData.get(key)).playback.revision, 8);
+    const validTransfer = { ...staleTransfer, playback: { revision: 8, videoId: "abcdefghijk" } };
+    assert.equal(await writeControlRoom(validTransfer, 3, 8), true);
+    const saved = JSON.parse(redisData.get(key));
+    assert.equal(saved.playbackControlVersion, 4);
+    assert.equal(saved.playback.revision, 8);
+    saved.status = "ended";
+    redisData.set(key, JSON.stringify(saved));
+    assert.equal(await writeControlRoom({ ...validTransfer, playbackControlVersion: 5 }, 4, 8), false);
+    assert.equal(JSON.parse(redisData.get(key)).status, "ended");
   } finally {
     globalThis.fetch = previousFetch;
     if (previousUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
