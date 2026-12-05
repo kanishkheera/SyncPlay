@@ -150,8 +150,7 @@
   .room-main>.heading-row,.room-main>.name-row,.room-main>.join-panel,.room-main>.hint{display:none!important;}
   .room-main>.layout{display:grid;height:100%;min-height:0;margin:0;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(170px,32dvh) minmax(0,1fr);gap:0;overflow:hidden;}
   .room-main .player-card{grid-column:1;grid-row:1;width:100%;height:100%;min-height:0;padding:0;border:0;border-radius:0;overflow:hidden;box-shadow:none;background:#08090d;}
-  .room-main .player-sharing-actions{flex:none;justify-content:space-between;gap:8px;padding:6px 10px;}
-  .room-main .player-sharing-actions .mobile-room-action,.room-main .player-sharing-actions .remove-video-btn{padding:6px 10px;font-size:10px;}
+  .room-main .player-sharing-actions{display:none!important;}
   .room-main .video-wrap{flex:1;min-height:0;width:100%;height:auto;max-height:none;aspect-ratio:auto;border-radius:0;}
   .room-main .landscape-search-panel,.room-main .now-playing,.room-main .mobile-room-bar{display:none!important;}
   .room-main .side,.room-main .side.mobile-open,.room-main .side.mobile-chat-open{position:static;grid-column:1;grid-row:2;display:grid;width:100%;height:100%;min-height:0;max-height:none;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;gap:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;overflow:hidden;transform:none;}
