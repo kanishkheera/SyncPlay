@@ -12,8 +12,8 @@ export function addSearchHistory(history, query) {
   ].slice(0, SEARCH_HISTORY_LIMIT);
 }
 
-export function searchHistoryStorageKey(profileId) {
-  return `syncplay-video-search-history-v1:${profileId}`;
+export function searchHistoryStorageKey(profileId, roomId = "") {
+  return `syncplay-video-search-history-v1:${profileId}:${encodeURIComponent(roomId)}`;
 }
 
 export function searchHistoryProfileId() {
@@ -25,10 +25,10 @@ export function searchHistoryProfileId() {
   return profileId;
 }
 
-export function clearSearchHistory() {
+export function clearSearchHistory(roomId) {
   try {
-    localStorage.removeItem(searchHistoryStorageKey(searchHistoryProfileId()));
+    localStorage.removeItem(searchHistoryStorageKey(searchHistoryProfileId(), roomId));
     localStorage.removeItem(LEGACY_HISTORY_KEY);
   } catch { /* Storage unavailable. */ }
-  if (typeof window !== "undefined") window.dispatchEvent(new Event("syncplay-reset-search-history"));
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("syncplay-reset-search-history", { detail: { roomId } }));
 }

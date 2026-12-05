@@ -937,7 +937,7 @@ export default function App() {
     setRoomBusy(true);
     try {
       const data = await enter("create", {});
-      clearSearchHistory();
+      clearSearchHistory(data.room.id);
       setRoom({ ...data.room, userId: data.userId });
       notify(`Room created: ${data.room.id}`);
     } catch (error) {

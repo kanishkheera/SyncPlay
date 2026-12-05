@@ -3,15 +3,10 @@ import { request } from "../lib/api.js";
 import { addSearchHistory, searchHistoryProfileId, searchHistoryStorageKey } from "../lib/searchHistory.js";
 
 const CACHE_KEY = "syncplay-video-search-cache-v1";
-const LEGACY_HISTORY_KEY = "syncplay-video-search-history-v1";
-const getHistoryKey = () => searchHistoryStorageKey(searchHistoryProfileId());
-const readSearchHistory = () => {
-  const key = getHistoryKey();
-  const current = readStorage(key, null);
-  if (Array.isArray(current)) return current;
-  const legacy = readStorage(LEGACY_HISTORY_KEY, []);
-  if (Array.isArray(legacy) && legacy.length) writeStorage(key, legacy);
-  return Array.isArray(legacy) ? legacy : [];
+const getHistoryKey = (roomId) => searchHistoryStorageKey(searchHistoryProfileId(), roomId);
+const readSearchHistory = (roomId) => {
+  const current = readStorage(getHistoryKey(roomId), []);
+  return Array.isArray(current) ? current : [];
 };
 const readStorage = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key) || "null") ?? fallback; }
@@ -28,15 +23,24 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [heading, setHeading] = useState("Recommended for you");
-  const [searchHistory, setSearchHistory] = useState(readSearchHistory);
+  const [historyState, setHistoryState] = useState(() => ({ roomId, items: readSearchHistory(roomId) }));
+  const searchHistory = historyState.roomId === roomId ? historyState.items : readSearchHistory(roomId);
+  const setSearchHistory = (next) => setHistoryState((current) => {
+    const previous = current.roomId === roomId ? current.items : readSearchHistory(roomId);
+    return { roomId, items: typeof next === "function" ? next(previous) : next };
+  });
   const modeRef = useRef(null);
   const requestId = useRef(0);
 
   useEffect(() => {
-    const resetHistory = () => setSearchHistory([]);
+    const resetHistory = (event) => {
+      if (event.detail?.roomId === roomId) setSearchHistory([]);
+    };
     window.addEventListener("syncplay-reset-search-history", resetHistory);
     return () => window.removeEventListener("syncplay-reset-search-history", resetHistory);
-  }, []);
+  }, [roomId]);
+
+  useEffect(() => setHistoryState({ roomId, items: readSearchHistory(roomId) }), [roomId]);
 
   const loadPage = async ({ mode, pageToken = "", append = false }) => {
     const id = ++requestId.current;
@@ -120,7 +124,7 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
     const mode = { type: "search", query: searchText };
     setSearchHistory((current) => {
       const updated = addSearchHistory(current, searchText);
-      writeStorage(getHistoryKey(), updated);
+      writeStorage(getHistoryKey(roomId), updated);
       return updated;
     });
     modeRef.current = mode;
