@@ -4,7 +4,7 @@ import ChatPanel from "./components/ChatPanel.jsx";
 import { RoomPanel } from "./components/RoomPanel.jsx";
 import VideoSearch from "./components/VideoSearch.jsx";
 import { request } from "./lib/api.js";
-import { isSeekDiscontinuity, observePlaybackDrift, planPlaybackSync, PLAYER_STATE } from "./lib/playbackSync.js";
+import { isSeekDiscontinuity, observePlaybackDrift, planPlaybackSync, planSmoothDriftCorrection, playbackPositionAt, PLAYER_STATE, shouldSuppressLoadCommand } from "./lib/playbackSync.js";
 import { getPlaybackClientId, nextPlaybackClientSequence } from "./lib/playbackClient.js";
 import { clearSearchHistory } from "./lib/searchHistory.js";
 import { updateServerClockEstimate } from "./lib/serverClock.js";
@@ -511,6 +511,10 @@ export default function App() {
   const lastAutoplayNoticeAtRef = useRef(0);
   const lastDriftCorrectionAtRef = useRef(0);
   const driftCandidateRef = useRef(null);
+  const driftRateCorrectionRef = useRef(null);
+  const lastRateCommandRef = useRef(null);
+  const lastAppliedSeekRevisionRef = useRef(null);
+  const playbackLogRef = useRef(() => {});
   const playerSampleRef = useRef(null);
   const playbackActionRef = useRef(null);
   const syncPlaybackRef = useRef(null);
@@ -531,6 +535,12 @@ export default function App() {
   };
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
+  playbackLogRef.current = (event, details) => {
+    let enabled = import.meta.env.DEV;
+    try { enabled ||= localStorage.getItem("syncplay-debug-playback") === "true"; }
+    catch { /* Debug logging is optional when storage is unavailable. */ }
+    if (enabled) console.info(`[SyncPlay] ${event}`, details);
+  };
   useEffect(() => {
     const onKicked = () => notifyRef.current("You have been removed from the room by the host.");
     window.addEventListener("syncplay:kicked", onKicked);
@@ -626,6 +636,15 @@ export default function App() {
     const activeRoom = roomRef.current;
     if (!activeRoom || !canControlRef.current) return;
     const current = activeRoom.playback || {};
+    playbackLogRef.current("playback-publish", {
+      action,
+      roomId: activeRoom.id,
+      actorId: activeRoom.userId,
+      controllerId: activeRoom.activePlaybackControllerId,
+      baseRevision: current.revision || 0,
+      sessionId: patch.sessionId || current.sessionId,
+      time: patch.time,
+    });
     pendingLocalActionRef.current = {
       baseRevision: current.revision || 0,
       sessionId: patch.sessionId || current.sessionId,
@@ -645,6 +664,8 @@ export default function App() {
     try {
       const response = await savePlayback(payload);
       applyPlaybackResponse(response, activeRoom.id);
+      if (action === "seek" && response.playback)
+        lastAppliedSeekRevisionRef.current = response.playback.revision;
       return response.playback;
     } catch (error) {
       if (error.data?.playback)
@@ -885,6 +906,22 @@ export default function App() {
         canCorrect: !canControlRef.current,
       });
       driftCandidateRef.current = driftObservation.candidate;
+      const baseRate = Number(playback.playbackRate) || 1;
+      const canSmoothCorrect = !canControlRef.current && playback.playing &&
+        playerState === PLAYER_STATE.PLAYING;
+      const previousRateCorrection = driftRateCorrectionRef.current;
+      const rateCorrection = planSmoothDriftCorrection({
+        drift: playbackPositionAt(playback, syncNow + serverClockOffset.current) - local.currentTime,
+        baseRate,
+        availableRates: player.getAvailablePlaybackRates?.() || [baseRate],
+        active: previousRateCorrection?.sessionId === playback.sessionId &&
+          previousRateCorrection?.baseRate === baseRate,
+        confirmed: driftObservation.confirmed,
+        allowed: canSmoothCorrect,
+      });
+      driftRateCorrectionRef.current = rateCorrection.active
+        ? { sessionId: playback.sessionId, baseRate, rate: rateCorrection.rate }
+        : null;
       const commands = planPlaybackSync({
         playback,
         local,
@@ -893,6 +930,12 @@ export default function App() {
         lastDriftCorrectionAt: lastDriftCorrectionAtRef.current,
         driftCorrectionConfirmed: driftObservation.confirmed,
         canCorrectDrift: !canControlRef.current,
+        driftCorrectionRate: rateCorrection.active ? rateCorrection.rate : null,
+        smoothCorrectionAvailable: rateCorrection.available,
+        lastAppliedSeekRevision: lastAppliedSeekRevisionRef.current,
+        applyExplicitSeek: !canControlRef.current || playback.updatedBy !== activeRoom.userId,
+        isController: canControlRef.current && local.videoId === playback.videoId &&
+          local.sessionId === playback.sessionId,
       });
       for (const command of commands) {
         if (command.type === "stop") {
@@ -903,20 +946,37 @@ export default function App() {
           sessionObservedPlayingRef.current = null;
           pendingSelectionRef.current = null;
           suppressPlayerEventRef.current = { sessionId: playback.sessionId, playing: false, until: Date.now() + 2000 };
+          playbackLogRef.current("sync-stop", { revision: playback.revision, sessionId: playback.sessionId });
           player.stopVideo?.();
         } else if (command.type === "load" || command.type === "cue") {
           const lastLoad = lastLoadCommandRef.current;
-          if (lastLoad?.sessionId === command.sessionId && Date.now() - lastLoad.at < 8000) continue;
+          if (shouldSuppressLoadCommand(lastLoad, command.sessionId, Date.now())) continue;
           lastLoadCommandRef.current = { sessionId: command.sessionId, at: Date.now() };
           lastAppliedSessionRef.current = command.sessionId;
+          lastAppliedSeekRevisionRef.current = playback.revision;
+          driftCandidateRef.current = null;
+          driftRateCorrectionRef.current = null;
+          lastRateCommandRef.current = null;
           if (lastAppliedSessionRef.current !== sessionObservedPlayingRef.current)
             sessionObservedPlayingRef.current = null;
           suppressPlayerEventRef.current = { sessionId: command.sessionId, playing: playback.playing, until: Date.now() + 2000 };
           const method = command.type === "load" ? "loadVideoById" : "cueVideoById";
+          playbackLogRef.current("sync-load", {
+            command: command.type,
+            videoId: command.videoId,
+            startSeconds: command.startSeconds,
+            revision: playback.revision,
+            sessionId: playback.sessionId,
+            controllerId: activeRoom.activePlaybackControllerId,
+          });
           player[method]?.({ videoId: command.videoId, startSeconds: command.startSeconds });
           if (command.playbackRate !== 1) {
             window.setTimeout(() => {
-              if (roomRef.current?.playback?.sessionId === command.sessionId)
+              const latestPlayback = roomRef.current?.playback;
+              if (playerRef.current === player &&
+                  latestPlayback?.sessionId === command.sessionId &&
+                  latestPlayback.revision === playback.revision &&
+                  Number(latestPlayback.playbackRate) === command.playbackRate)
                 player.setPlaybackRate?.(command.playbackRate);
             }, 500);
           }
@@ -925,22 +985,60 @@ export default function App() {
           if (lastCommand?.type === "play" && lastCommand.sessionId === playback.sessionId && Date.now() - lastCommand.at < 8000) continue;
           lastTransportCommandRef.current = { type: "play", sessionId: playback.sessionId, at: Date.now() };
           suppressPlayerEventRef.current = { sessionId: playback.sessionId, playing: true, until: Date.now() + 2000 };
+          playbackLogRef.current("sync-play", { revision: playback.revision, sessionId: playback.sessionId, playerState });
           player.playVideo?.();
         } else if (command.type === "pause") {
           const lastCommand = lastTransportCommandRef.current;
           if (lastCommand?.type === "pause" && lastCommand.sessionId === playback.sessionId && Date.now() - lastCommand.at < 1800) continue;
           lastTransportCommandRef.current = { type: "pause", sessionId: playback.sessionId, at: Date.now() };
           suppressPlayerEventRef.current = { sessionId: playback.sessionId, playing: false, until: Date.now() + 2000 };
+          playbackLogRef.current("sync-pause", { revision: playback.revision, sessionId: playback.sessionId, playerState });
           player.pauseVideo?.();
         } else if (command.type === "seek") {
           lastDriftCorrectionAtRef.current = Date.now();
           driftCandidateRef.current = null;
           playerSampleRef.current = null;
+          if (Number.isSafeInteger(command.revision))
+            lastAppliedSeekRevisionRef.current = command.revision;
+          playbackLogRef.current("sync-seek", {
+            reason: command.reason || "severe-drift-recovery",
+            role: canControlRef.current ? "controller" : "follower",
+            roomId: activeRoom.id,
+            actorId: activeRoom.userId,
+            controllerId: activeRoom.activePlaybackControllerId,
+            revision: playback.revision,
+            sessionId: playback.sessionId,
+            roomAction: playback.lastAction,
+            updatedBy: playback.updatedBy,
+            localTime: local.currentTime,
+            targetTime: command.seconds,
+            driftSeconds: command.seconds - local.currentTime,
+            playerState,
+            updatedAt: playback.updatedAt,
+            serverOffsetMs: serverClockOffset.current,
+          });
           player.seekTo?.(command.seconds, true);
         } else if (command.type === "rate") {
           const supportedRates = player.getAvailablePlaybackRates?.() || [1];
-          if (supportedRates.some((rate) => Math.abs(rate - command.playbackRate) < 0.01))
-            player.setPlaybackRate?.(command.playbackRate);
+          if (!supportedRates.some((rate) => Math.abs(rate - command.playbackRate) < 0.01)) continue;
+          const rateCommand = lastRateCommandRef.current;
+          if (rateCommand?.sessionId === playback.sessionId &&
+              Math.abs(rateCommand.rate - command.playbackRate) < 0.01 &&
+              Date.now() - rateCommand.at < 5000) continue;
+          lastRateCommandRef.current = {
+            sessionId: playback.sessionId,
+            rate: command.playbackRate,
+            at: Date.now(),
+          };
+          playbackLogRef.current("sync-rate", {
+            role: canControlRef.current ? "controller" : "follower",
+            rate: command.playbackRate,
+            roomRate: playback.playbackRate,
+            correctionActive: rateCorrection.active,
+            revision: playback.revision,
+            sessionId: playback.sessionId,
+          });
+          player.setPlaybackRate?.(command.playbackRate);
         }
       }
     };
@@ -991,6 +1089,18 @@ export default function App() {
             sessionId: playback.sessionId,
             startedAt: now,
           };
+          playbackLogRef.current("controller-observed-seek", {
+            roomId: activeRoom.id,
+            actorId: activeRoom.userId,
+            controllerId: activeRoom.activePlaybackControllerId,
+            revision: playback.revision,
+            sessionId: playback.sessionId,
+            previousTime: sample.time,
+            currentTime,
+            expectedAdvance,
+            actualAdvance,
+            playerState,
+          });
           playbackActionRef.current?.("seek", {
             videoId: playback.videoId,
             sessionId: playback.sessionId,
@@ -1197,9 +1307,18 @@ export default function App() {
     };
     // Invoke the player inside the click gesture to preserve browser autoplay permission.
     lastAppliedSessionRef.current = sessionId;
+    lastLoadCommandRef.current = { sessionId, at: Date.now() };
     sessionObservedPlayingRef.current = null;
     lastTransportCommandRef.current = null;
     suppressPlayerEventRef.current = { sessionId, playing: true, until: Date.now() + 2000 };
+    playbackLogRef.current("controller-select-load", {
+      roomId: roomRef.current?.id,
+      actorId: roomRef.current?.userId,
+      controllerId: roomRef.current?.activePlaybackControllerId,
+      videoId,
+      sessionId,
+      baseRevision: currentPlayback.revision || 0,
+    });
     playerRef.current?.loadVideoById?.({ videoId, startSeconds: 0 });
     const result = await sendPlaybackAction("select", {
       videoId,

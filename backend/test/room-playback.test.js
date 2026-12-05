@@ -409,6 +409,16 @@ test("authorized playback changes advance the server revision and reject stale s
   assert.equal(paused.payload.playback.playing, false);
   assert.equal(paused.payload.playback.time, 15.25);
   assert.equal(paused.payload.playback.revision, active.revision + 1);
+  assert.equal(paused.payload.playback.lastAction, "pause");
+
+  const sought = await call("POST", `rooms/${roomId}/playback`, {
+    body: playbackBody(hostId, "host-tab-identity", 3, paused.payload.playback, {
+      action: "seek", playing: false, time: 7.5,
+    }),
+  });
+  assert.equal(sought.statusCode, 200);
+  assert.equal(sought.payload.playback.lastAction, "seek");
+  assert.equal(sought.payload.playback.time, 7.5);
 
   const outOfOrder = await call("POST", `rooms/${roomId}/playback`, {
     body: playbackBody(hostId, "host-tab-identity", 1, active, { action: "play" }),
@@ -424,7 +434,7 @@ test("authorized playback changes advance the server revision and reject stale s
   assert.equal(delayedSameVideoAction.payload.playback.playing, false);
 
   const staleVideoEvent = await call("POST", `rooms/${roomId}/playback`, {
-    body: playbackBody(hostId, "host-tab-identity", 3, active, {
+    body: playbackBody(hostId, "host-tab-identity", 4, active, {
       action: "pause", playing: false, videoId: "zzzzzzzzzzz",
     }),
   });
@@ -432,7 +442,8 @@ test("authorized playback changes advance the server revision and reject stale s
   assert.equal(staleVideoEvent.payload.playback.videoId, "abcdefghijk");
 
   const latest = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
-  assert.equal(latest.payload.room.playback.revision, paused.payload.playback.revision);
+  assert.equal(latest.payload.room.playback.revision, sought.payload.playback.revision);
+  assert.equal(latest.payload.room.playback.lastAction, "seek");
 });
 
 test("a new video session invalidates delayed actions from the previous video", async () => {
@@ -444,6 +455,7 @@ test("a new video session invalidates delayed actions from the previous video", 
     }),
   });
   const firstState = first.payload.playback;
+  assert.equal(firstState.lastAction, "select");
   const second = await call("POST", `rooms/${roomId}/playback`, {
     body: playbackBody(hostId, "host-tab-identity", 2, firstState, {
       action: "select", videoId: "zyxwvutsrqp", sessionId: "session-bravo-0002",
@@ -451,6 +463,7 @@ test("a new video session invalidates delayed actions from the previous video", 
   });
   assert.equal(second.statusCode, 200);
   assert.equal(second.payload.playback.videoId, "zyxwvutsrqp");
+  assert.equal(second.payload.playback.lastAction, "select");
   assert.equal(second.payload.playback.sessionVersion, firstState.sessionVersion + 1);
 
   const delayedOldPause = await call("POST", `rooms/${roomId}/playback`, {
@@ -515,6 +528,12 @@ test("playback control is exclusive, protects search, and supports explicit host
     }),
   });
   assert.equal(listenerPlay.statusCode, 403);
+  const listenerSeek = await call("POST", `rooms/${roomId}/playback`, {
+    body: playbackBody(listener.payload.userId, "listener-tab-identity", 2, guestPlay.payload.playback, {
+      action: "seek", time: 30, playing: true, playbackControlVersion: 1,
+    }),
+  });
+  assert.equal(listenerSeek.statusCode, 403);
   const staleGuestPlay = await call("POST", `rooms/${roomId}/playback`, {
     body: playbackBody(guestId, "guest-tab-identity", 2, guestPlay.payload.playback, {
       action: "pause", playing: false, playbackControlVersion: 0,
