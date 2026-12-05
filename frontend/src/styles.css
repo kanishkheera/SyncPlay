@@ -204,3 +204,7 @@
   .room-main .portrait-shared-content>.room-panel.mobile-panel-active{display:block;flex:1 1 0;min-height:0;height:100%;}
   .room-main .portrait-shared-content>.video-search{flex:1 1 0;min-height:0;height:100%;}
 }
+
+/* Keep follower input out of the YouTube iframe. The room controller still
+   controls playback through the embedded player and shared room actions. */
+.video-wrap .player-control-shield{position:absolute;inset:0;z-index:2;background:transparent;touch-action:none;cursor:default}

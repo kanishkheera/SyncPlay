@@ -132,7 +132,9 @@ function useRoom() {
   useEffect(() => {
     if (room?.status === "ended") return undefined;
     refresh();
-    const timer = setInterval(refresh, room?.playback?.videoId ? 1000 : 5000);
+    // Poll playback state twice per second so guests receive controller
+    // transport and seek changes promptly, without overlapping requests.
+    const timer = setInterval(refresh, room?.playback?.videoId ? 500 : 5000);
     const refreshWhenVisible = () => {
       if (!document.hidden) refresh();
     };
