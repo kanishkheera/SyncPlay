@@ -25,15 +25,28 @@ function useRoom() {
   const [messages, setMessages] = useState([]);
   const [joinedAt, setJoinedAt] = useState(null);
   const [online, setOnline] = useState(false);
+  const enterInFlight = useRef(false);
   const cursor = useRef("");
   const refreshSequence = useRef(0);
   const refreshInFlight = useRef(false);
   const serverClockOffset = useRef(0);
   const roomRef = useRef(room);
   roomRef.current = room;
+  const discardInvalidRoomSession = (roomId) => {
+    if (roomRef.current?.id !== roomId) return;
+    localStorage.removeItem(`syncplay-user-${roomId}`);
+    localStorage.removeItem(`syncplay-session-${roomId}`);
+    roomRef.current = null;
+    setRoom(null);
+    setMessages([]);
+    setJoinedAt(null);
+    cursor.current = "";
+    history.replaceState({}, "", location.pathname);
+  };
 
   const refresh = useCallback(async () => {
     if (document.hidden) return;
+    if (roomRef.current?.status === "ended") return;
     if (refreshInFlight.current) return;
     try {
       if (!roomRef.current) {
@@ -45,14 +58,23 @@ function useRoom() {
       const requestId = ++refreshSequence.current;
       const requestStartedAt = Date.now();
       const uid = localStorage.getItem(`syncplay-user-${activeRoom.id}`) || "";
-      const data = await request(`rooms/${activeRoom.id}/state?userId=${uid}`);
+      const sessionToken = localStorage.getItem(`syncplay-session-${activeRoom.id}`) || "";
+      const data = await request(`rooms/${activeRoom.id}/state?userId=${encodeURIComponent(uid)}`, {
+        headers: { "x-syncplay-session": sessionToken },
+      });
       const receivedAt = Date.now();
       if (
         requestId !== refreshSequence.current ||
-        roomRef.current?.id !== activeRoom.id
+        roomRef.current?.id !== activeRoom.id ||
+        roomRef.current?.status === "ended"
       )
         return;
       setOnline(true);
+      if (data.room.status === "ended") {
+        roomRef.current = { ...data.room, status: "ended", userId: uid };
+        setRoom(roomRef.current);
+        return;
+      }
       if (Number.isFinite(data.serverNow))
         serverClockOffset.current = data.serverNow - (requestStartedAt + receivedAt) / 2;
       setRoom((current) => {
@@ -65,8 +87,9 @@ function useRoom() {
           playback: incomingRevision < currentRevision ? current.playback : data.room.playback,
         };
       });
-    } catch {
+    } catch (error) {
       setOnline(false);
+      if ([403, 404, 410].includes(error.status)) discardInvalidRoomSession(roomRef.current?.id);
     } finally {
       refreshInFlight.current = false;
     }
@@ -74,12 +97,13 @@ function useRoom() {
 
   const pollMessages = useCallback(async () => {
     const activeRoom = roomRef.current;
-    if (!activeRoom) return;
+    if (!activeRoom || activeRoom.status === "ended") return;
     try {
       const data = await request(
-        `rooms/${activeRoom.id}/messages?after=${encodeURIComponent(cursor.current)}`,
+        `rooms/${activeRoom.id}/messages?${new URLSearchParams({ after: cursor.current, userId: activeRoom.userId })}`,
+        { headers: { "x-syncplay-session": localStorage.getItem(`syncplay-session-${activeRoom.id}`) || "" } },
       );
-      if (roomRef.current?.id !== activeRoom.id) return;
+      if (roomRef.current?.id !== activeRoom.id || roomRef.current?.status === "ended") return;
       if (data.messages?.length)
         setMessages((current) => {
           const known = new Set(current.map((message) => message.id));
@@ -95,6 +119,7 @@ function useRoom() {
   }, []);
 
   useEffect(() => {
+    if (room?.status === "ended") return undefined;
     refresh();
     const timer = setInterval(refresh, room?.playback?.videoId ? 1000 : 5000);
     const refreshWhenVisible = () => {
@@ -105,9 +130,9 @@ function useRoom() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [refresh, !!room?.playback?.videoId]);
+  }, [refresh, !!room?.playback?.videoId, room?.status]);
   useEffect(() => {
-    if (!room?.id || !room?.userId) return undefined;
+    if (!room?.id || !room?.userId || room.status === "ended") return undefined;
     let active = true;
     let heartbeatInFlight = false;
     const heartbeat = async () => {
@@ -116,10 +141,13 @@ function useRoom() {
       try {
         await request(`rooms/${room.id}/heartbeat`, {
           method: "POST",
-          body: JSON.stringify({ userId: room.userId }),
+          body: JSON.stringify({ userId: room.userId, sessionToken: localStorage.getItem(`syncplay-session-${room.id}`) || "" }),
         });
       } catch (error) {
-        if (active && error.status === 403) setOnline(false);
+        if (active && [403, 404, 410].includes(error.status)) {
+          setOnline(false);
+          discardInvalidRoomSession(room.id);
+        }
       } finally {
         heartbeatInFlight = false;
       }
@@ -135,14 +163,18 @@ function useRoom() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", heartbeatWhenVisible);
     };
-  }, [room?.id, room?.userId]);
+  }, [room?.id, room?.userId, room?.status]);
   useEffect(() => {
+    if (room?.status === "ended") return undefined;
     pollMessages();
     const timer = setInterval(pollMessages, 2500);
     return () => clearInterval(timer);
-  }, [pollMessages]);
+  }, [pollMessages, room?.status]);
 
   const enter = async (kind, payload) => {
+    if (enterInFlight.current) throw new Error("A room request is already in progress.");
+    enterInFlight.current = true;
+    try {
     const requiredName = name.trim();
     if (!requiredName)
       throw new Error("Enter your name before creating or joining a room.");
@@ -150,41 +182,54 @@ function useRoom() {
     const requestedId = String(payload.roomId || "").toUpperCase();
     if (kind === "join" && previousRoom?.id === requestedId)
       return { room: previousRoom, userId: previousRoom.userId };
+    if (previousRoom && previousRoom.id !== requestedId && previousRoom.userId === previousRoom.hostId)
+      throw new Error("End your current room before creating or joining another room.");
     const body = { ...payload, name: requiredName };
     if (kind === "create") body.ownerId = getOrCreateOwnerId();
     if (kind === "join") {
-      const returningUserId = localStorage.getItem(
-        `syncplay-user-${requestedId}`,
-      );
-      if (returningUserId) body.userId = returningUserId;
+      const joinRequestKey = `syncplay-join-request-${requestedId}`;
+      let joinRequestId = localStorage.getItem(joinRequestKey) || "";
+      if (!/^[a-zA-Z0-9_-]{16,64}$/.test(joinRequestId)) {
+        joinRequestId = globalThis.crypto?.randomUUID?.().replace(/-/g, "") ||
+          `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+        localStorage.setItem(joinRequestKey, joinRequestId);
+      }
+      body.joinRequestId = joinRequestId;
     }
     const data = await request(`rooms/${kind}`, {
       method: "POST",
       body: JSON.stringify(body),
     });
+    localStorage.setItem(`syncplay-user-${data.room.id}`, data.userId);
+    if (data.sessionToken) localStorage.setItem(`syncplay-session-${data.room.id}`, data.sessionToken);
+    const authoritative = await request(`rooms/${data.room.id}/state?userId=${encodeURIComponent(data.userId)}`, {
+      headers: { "x-syncplay-session": data.sessionToken || "" },
+    });
+    if (authoritative.room.status === "ended") {
+      localStorage.removeItem(`syncplay-user-${data.room.id}`);
+      localStorage.removeItem(`syncplay-session-${data.room.id}`);
+      throw new Error("The host has ended the room.");
+    }
     if (previousRoom && previousRoom.id !== data.room.id) {
-      try {
-        await request(`rooms/${previousRoom.id}/leave`, {
-          method: "POST",
-          body: JSON.stringify({
-            userId: localStorage.getItem(`syncplay-user-${previousRoom.id}`),
-          }),
-        });
-      } catch {
-        /* The previous room may have expired while switching. */
-      }
+      await request(`rooms/${previousRoom.id}/leave`, {
+        method: "POST",
+        body: JSON.stringify({ userId: previousRoom.userId, sessionToken: localStorage.getItem(`syncplay-session-${previousRoom.id}`) || "" }),
+      }).catch((error) => { if (error.status !== 410) throw error; });
       localStorage.removeItem(`syncplay-user-${previousRoom.id}`);
+      localStorage.removeItem(`syncplay-session-${previousRoom.id}`);
     }
     refreshSequence.current += 1;
-    const enteredRoom = { ...data.room, userId: data.userId };
-    if (Number.isFinite(data.serverNow)) serverClockOffset.current = data.serverNow - Date.now();
+    const enteredRoom = { ...authoritative.room, userId: data.userId };
+    if (Number.isFinite(authoritative.serverNow)) serverClockOffset.current = authoritative.serverNow - Date.now();
     roomRef.current = enteredRoom;
     setRoom(enteredRoom);
     setMessages([]);
     cursor.current = "";
     setJoinedAt(Date.now());
     try {
-      const history = await request(`rooms/${data.room.id}/messages`);
+      const history = await request(`rooms/${data.room.id}/messages?userId=${encodeURIComponent(data.userId)}`, {
+        headers: { "x-syncplay-session": data.sessionToken || "" },
+      });
       if (roomRef.current?.id === data.room.id) {
         setMessages(history.messages || []);
         cursor.current = history.cursor || "";
@@ -192,9 +237,49 @@ function useRoom() {
     } catch {
       /* The regular message poll will retry. */
     }
-    localStorage.setItem(`syncplay-user-${data.room.id}`, data.userId);
+    if (kind === "join") localStorage.removeItem(`syncplay-join-request-${requestedId}`);
     history.replaceState({}, "", `?room=${data.room.id}`);
     return data;
+    } finally {
+      enterInFlight.current = false;
+    }
+  };
+  const reconnect = async (roomId, userId) => {
+    if (enterInFlight.current) throw new Error("A room request is already in progress.");
+    enterInFlight.current = true;
+    try {
+      const data = await request("rooms/reconnect", {
+        method: "POST",
+        body: JSON.stringify({
+          roomId,
+          userId,
+          sessionToken: localStorage.getItem(`syncplay-session-${roomId}`) || "",
+          ownerId: localStorage.getItem("syncplay-owner-id") || "",
+          name: name.trim(),
+        }),
+      });
+      if (data.sessionToken) localStorage.setItem(`syncplay-session-${data.room.id}`, data.sessionToken);
+      const authoritative = await request(`rooms/${data.room.id}/state?userId=${encodeURIComponent(data.userId)}`, {
+        headers: { "x-syncplay-session": data.sessionToken || "" },
+      });
+      if (authoritative.room.status === "ended") {
+        localStorage.removeItem(`syncplay-user-${data.room.id}`);
+        localStorage.removeItem(`syncplay-session-${data.room.id}`);
+        throw new Error("The host has ended the room.");
+      }
+      refreshSequence.current += 1;
+      const rejoined = { ...authoritative.room, userId: data.userId };
+      roomRef.current = rejoined;
+      setRoom(rejoined);
+      setMessages([]);
+      cursor.current = "";
+      setJoinedAt(Date.now());
+      if (Number.isFinite(authoritative.serverNow)) serverClockOffset.current = authoritative.serverNow - Date.now();
+      history.replaceState({}, "", `?room=${data.room.id}`);
+      return data;
+    } finally {
+      enterInFlight.current = false;
+    }
   };
 
   const send = async (text) => {
@@ -202,6 +287,7 @@ function useRoom() {
       method: "POST",
       body: JSON.stringify({
         userId: localStorage.getItem(`syncplay-user-${room.id}`),
+        sessionToken: localStorage.getItem(`syncplay-session-${room.id}`) || "",
         text,
       }),
     });
@@ -226,6 +312,7 @@ function useRoom() {
         method: "POST",
         body: JSON.stringify({
           userId: activeRoom.userId,
+          sessionToken: localStorage.getItem(`syncplay-session-${activeRoom.id}`) || "",
           baseRevision: currentPlayback.revision || 0,
           baseSessionVersion: currentPlayback.sessionVersion || 0,
           sessionId: currentPlayback.sessionId || "",
@@ -249,19 +336,54 @@ function useRoom() {
   const leave = async () => {
     const activeRoom = roomRef.current;
     if (!activeRoom) return;
-    await request(`rooms/${activeRoom.id}/leave`, {
-      method: "POST",
-      body: JSON.stringify({
-        userId: localStorage.getItem(`syncplay-user-${activeRoom.id}`),
-      }),
-    });
+    try {
+      await request(`rooms/${activeRoom.id}/leave`, {
+        method: "POST",
+        body: JSON.stringify({ userId: activeRoom.userId, sessionToken: localStorage.getItem(`syncplay-session-${activeRoom.id}`) || "" }),
+      });
+    } catch (error) {
+      if (![403, 404, 410].includes(error.status)) throw error;
+    }
     refreshSequence.current += 1;
     localStorage.removeItem(`syncplay-user-${activeRoom.id}`);
+    localStorage.removeItem(`syncplay-session-${activeRoom.id}`);
+    roomRef.current = null;
     setRoom(null);
     setMessages([]);
     setJoinedAt(null);
     cursor.current = "";
     history.replaceState({}, "", location.pathname);
+  };
+  const clearEndedRoom = (roomId) => {
+    refreshSequence.current += 1;
+    localStorage.removeItem(`syncplay-user-${roomId}`);
+    localStorage.removeItem(`syncplay-session-${roomId}`);
+    roomRef.current = null;
+    setRoom(null);
+    setMessages([]);
+    setJoinedAt(null);
+    cursor.current = "";
+    history.replaceState({}, "", location.pathname);
+  };
+  const markRoomEnded = (roomId) => {
+    refreshSequence.current += 1;
+    const active = roomRef.current;
+    if (active?.id !== roomId) return;
+    const ended = {
+      ...active,
+      status: "ended",
+      participants: [],
+      playbackControllers: [],
+      playback: {
+        ...active.playback,
+        videoId: null,
+        title: "Nothing playing yet",
+        time: 0,
+        playing: false,
+      },
+    };
+    roomRef.current = ended;
+    setRoom(ended);
   };
   return {
     room,
@@ -272,10 +394,13 @@ function useRoom() {
     joinedAt,
     online,
     enter,
+    reconnect,
     send,
     savePlayback,
     serverClockOffset,
     leave,
+    clearEndedRoom,
+    markRoomEnded,
   };
 }
 
@@ -289,10 +414,13 @@ export default function App() {
     joinedAt,
     online,
     enter,
+    reconnect,
     send,
     savePlayback,
     serverClockOffset,
     leave,
+    clearEndedRoom,
+    markRoomEnded,
   } = useRoom();
   const [joinOpen, setJoinOpen] = useState(false);
   const [code, setCode] = useState("");
@@ -307,6 +435,12 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [toast, setToast] = useState("");
   const [playerReady, setPlayerReady] = useState(false);
+  const [reconnectPrompt, setReconnectPrompt] = useState(null);
+  const [roomBusy, setRoomBusy] = useState(false);
+  const [endConfirmationOpen, setEndConfirmationOpen] = useState(false);
+  const [endTarget, setEndTarget] = useState(null);
+  const endRequestInFlight = useRef(false);
+  const handledEndedRoomRef = useRef("");
   useEffect(() => {
     const media = window.matchMedia("(max-width: 680px) and (orientation: portrait)");
     const updateLayout = () => setIsMobilePortrait(media.matches);
@@ -414,32 +548,12 @@ export default function App() {
     }
   }, [messages, room?.id, room?.userId, joinedAt, mobileSidebarOpen, mobilePanelTab, isMobilePortrait]);
 
-  useEffect(() => {
-    if (!room?.id || !room?.userId) return;
-    let leaveQueued = false;
-    const leaveOnPageClose = () => {
-      if (leaveQueued) return;
-      leaveQueued = true;
-      const apiBase = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
-      const endpoint = `${apiBase}/rooms/${encodeURIComponent(room.id)}/leave?userId=${encodeURIComponent(room.userId)}`;
-      const body = new Blob([""], { type: "text/plain" });
-      const queued = navigator.sendBeacon?.(endpoint, body) || false;
-      if (!queued) {
-        fetch(endpoint, { method: "POST", body: "", keepalive: true }).catch(() => {});
-      }
-    };
-    window.addEventListener("pagehide", leaveOnPageClose);
-    return () => {
-      window.removeEventListener("pagehide", leaveOnPageClose);
-    };
-  }, [room?.id, room?.userId]);
-
   const state = room?.playback;
   const applyPlaybackResponse = (response, roomId = roomRef.current?.id) => {
     const playback = response?.playback;
     if (!playback || !roomId) return;
     const latest = roomRef.current;
-    if (latest?.id !== roomId || playback.revision < (latest.playback?.revision || 0)) return;
+    if (latest?.id !== roomId || latest.status === "ended" || playback.revision < (latest.playback?.revision || 0)) return;
     const updated = { ...latest, playback };
     roomRef.current = updated;
     if (pendingLocalActionRef.current && playback.revision > pendingLocalActionRef.current.baseRevision)
@@ -761,15 +875,21 @@ export default function App() {
   }, [playerReady, room?.id]);
 
   const createRoom = async () => {
+    if (roomBusy) return;
+    setRoomBusy(true);
     try {
       const data = await enter("create", {});
       setRoom({ ...data.room, userId: data.userId });
       notify(`Room created: ${data.room.id}`);
     } catch (error) {
       notify(error.message);
+    } finally {
+      setRoomBusy(false);
     }
   };
   const joinRoom = async (roomCode = code) => {
+    if (roomBusy) return;
+    setRoomBusy(true);
     try {
       const data = await enter("join", {
         roomId: roomCode.trim().toUpperCase(),
@@ -778,18 +898,157 @@ export default function App() {
       setJoinOpen(false);
     } catch (error) {
       notify(error.message);
+    } finally {
+      setRoomBusy(false);
     }
   };
   useEffect(() => {
     const requestedRoom = new URLSearchParams(location.search).get("room");
     if (!requestedRoom) return;
-    setCode(requestedRoom);
-    if (name.trim()) joinRoom(requestedRoom);
-    else {
+    const normalizedRoom = requestedRoom.trim().toUpperCase();
+    setCode(normalizedRoom);
+    const savedUserId = localStorage.getItem(`syncplay-user-${normalizedRoom}`);
+    if (savedUserId) {
+      const sessionToken = localStorage.getItem(`syncplay-session-${normalizedRoom}`) || "";
+      request(`rooms/${normalizedRoom}/state?userId=${encodeURIComponent(savedUserId)}`, {
+        headers: { "x-syncplay-session": sessionToken },
+      }).then(({ room: savedRoom }) => {
+        if (savedRoom.status === "ended") {
+          localStorage.removeItem(`syncplay-user-${normalizedRoom}`);
+          localStorage.removeItem(`syncplay-session-${normalizedRoom}`);
+          history.replaceState({}, "", location.pathname);
+          notify("The host has ended the room.");
+          return;
+        }
+        setReconnectPrompt({ roomId: normalizedRoom, userId: savedUserId, isHost: savedRoom.hostId === savedUserId });
+      }).catch((error) => {
+        if ([403, 404, 410].includes(error.status)) {
+          if (error.status === 403) {
+            setReconnectPrompt({ roomId: normalizedRoom, userId: savedUserId, isHost: null });
+          } else {
+            localStorage.removeItem(`syncplay-user-${normalizedRoom}`);
+            localStorage.removeItem(`syncplay-session-${normalizedRoom}`);
+            history.replaceState({}, "", location.pathname);
+          }
+        }
+        notify(error.message);
+      });
+    } else if (name.trim()) {
+      joinRoom(normalizedRoom);
+    } else {
       setJoinOpen(true);
       notify("Enter your name before joining this room.");
     }
   }, []);
+
+  useEffect(() => {
+    if (room?.status !== "ended" || handledEndedRoomRef.current === room.id) return undefined;
+    const endedRoomId = room.id;
+    handledEndedRoomRef.current = endedRoomId;
+    localStorage.removeItem(`syncplay-user-${endedRoomId}`);
+    localStorage.removeItem(`syncplay-session-${endedRoomId}`);
+    setReconnectPrompt(null);
+    setEndConfirmationOpen(false);
+    playerRef.current?.stopVideo?.();
+    playerRef.current?.destroy?.();
+    playerRef.current = null;
+    playerReadyRef.current = false;
+    setPlayerReady(false);
+    notify("The host has ended the room.");
+    const timer = setTimeout(() => clearEndedRoom(endedRoomId), 1800);
+    return () => clearTimeout(timer);
+  }, [room?.id, room?.status]);
+
+  const rejoinPendingRoom = async () => {
+    if (!reconnectPrompt || roomBusy) return;
+    setRoomBusy(true);
+    try {
+      await reconnect(reconnectPrompt.roomId, reconnectPrompt.userId);
+      setReconnectPrompt(null);
+      setJoinOpen(false);
+      notify("Reconnected to your room.");
+    } catch (error) {
+      if (error.status === 410 || error.status === 404 || error.message === "The host has ended the room.") {
+        localStorage.removeItem(`syncplay-user-${reconnectPrompt.roomId}`);
+        localStorage.removeItem(`syncplay-session-${reconnectPrompt.roomId}`);
+        history.replaceState({}, "", location.pathname);
+        setReconnectPrompt(null);
+        notify("The host has ended the room.");
+      } else notify(error.message);
+    } finally {
+      setRoomBusy(false);
+    }
+  };
+  const leavePendingRoom = async () => {
+    if (!reconnectPrompt || roomBusy) return;
+    if (reconnectPrompt.isHost) {
+      setEndTarget({ roomId: reconnectPrompt.roomId, userId: reconnectPrompt.userId, pending: true });
+      setEndConfirmationOpen(true);
+      return;
+    }
+    setRoomBusy(true);
+    try {
+      await request(`rooms/${reconnectPrompt.roomId}/leave`, {
+        method: "POST",
+        body: JSON.stringify({ userId: reconnectPrompt.userId, sessionToken: localStorage.getItem(`syncplay-session-${reconnectPrompt.roomId}`) || "" }),
+      });
+      localStorage.removeItem(`syncplay-user-${reconnectPrompt.roomId}`);
+      localStorage.removeItem(`syncplay-session-${reconnectPrompt.roomId}`);
+      setReconnectPrompt(null);
+      history.replaceState({}, "", location.pathname);
+      notify("You left the room.");
+    } catch (error) {
+      if (error.message.includes("The host cannot leave")) {
+        try {
+          await reconnect(reconnectPrompt.roomId, reconnectPrompt.userId);
+          setReconnectPrompt(null);
+          setEndTarget({ roomId: reconnectPrompt.roomId, userId: reconnectPrompt.userId, pending: true });
+          setEndConfirmationOpen(true);
+        } catch (reconnectError) {
+          notify(reconnectError.message);
+        }
+      } else if ([403, 404, 410].includes(error.status)) {
+        localStorage.removeItem(`syncplay-user-${reconnectPrompt.roomId}`);
+        localStorage.removeItem(`syncplay-session-${reconnectPrompt.roomId}`);
+        setReconnectPrompt(null);
+        history.replaceState({}, "", location.pathname);
+        notify("The host has ended the room.");
+      } else notify(error.message);
+    } finally {
+      setRoomBusy(false);
+    }
+  };
+  const confirmEndRoom = async () => {
+    const target = endTarget || (room ? { roomId: room.id, userId: room.userId } : null);
+    if (!target || endRequestInFlight.current) return;
+    endRequestInFlight.current = true;
+    setRoomBusy(true);
+    try {
+      await request(`rooms/${target.roomId}/end`, {
+        method: "POST",
+        body: JSON.stringify({
+          userId: target.userId,
+          sessionToken: localStorage.getItem(`syncplay-session-${target.roomId}`) || "",
+          ownerId: localStorage.getItem("syncplay-owner-id") || "",
+        }),
+      });
+      setEndConfirmationOpen(false);
+      setEndTarget(null);
+      setReconnectPrompt(null);
+      if (room?.id === target.roomId) markRoomEnded(target.roomId);
+      else {
+        localStorage.removeItem(`syncplay-user-${target.roomId}`);
+        localStorage.removeItem(`syncplay-session-${target.roomId}`);
+        history.replaceState({}, "", location.pathname);
+        notify("The host has ended the room.");
+      }
+    } catch (error) {
+      notify(error.message);
+    } finally {
+      endRequestInFlight.current = false;
+      setRoomBusy(false);
+    }
+  };
 
   const playVideo = async (video) => {
     const videoId = video.videoId;
@@ -871,7 +1130,7 @@ export default function App() {
     try {
       const result = await request(`rooms/${room.id}/controllers`, {
         method: "POST",
-        body: JSON.stringify({ userId: room.userId, targetUserId, allowed }),
+        body: JSON.stringify({ userId: room.userId, sessionToken: localStorage.getItem(`syncplay-session-${room.id}`) || "", targetUserId, allowed }),
       });
       setRoom((current) => current?.id === room.id
         ? { ...current, playbackControllers: result.playbackControllers || [] }
@@ -882,11 +1141,20 @@ export default function App() {
     }
   };
   const leaveRoom = async () => {
+    if (roomBusy) return;
+    if (isHost) {
+      setEndTarget({ roomId: room.id, userId: room.userId });
+      setEndConfirmationOpen(true);
+      return;
+    }
+    setRoomBusy(true);
     try {
-      if (isHost && state?.videoId && !(await removeVideo())) return;
       await leave();
+      notify("You left the room.");
     } catch (error) {
       notify(error.message);
+    } finally {
+      setRoomBusy(false);
     }
   };
   const selectRoomTab = (tab) => {
@@ -908,13 +1176,14 @@ export default function App() {
             <button
               className="btn"
               onClick={createRoom}
-              disabled={!name.trim()}
+              disabled={!name.trim() || roomBusy}
             >
-              ＋ Create room
+              {roomBusy ? "Creating…" : "＋ Create room"}
             </button>
             <button
               className="btn primary"
               onClick={() => setJoinOpen((value) => !value)}
+              disabled={roomBusy}
             >
               Join a room
             </button>
@@ -946,8 +1215,8 @@ export default function App() {
               maxLength="12"
               aria-label="Room code"
             />
-            <button className="btn primary" onClick={() => joinRoom()} disabled={!name.trim()}>
-              Join room
+            <button className="btn primary" onClick={() => joinRoom()} disabled={!name.trim() || roomBusy}>
+              {roomBusy ? "Joining…" : "Join room"}
             </button>
           </div>
         )}
@@ -957,7 +1226,7 @@ export default function App() {
               <div className={`player-sharing-actions${canControl && state?.videoId ? " has-stop-sharing" : ""}`}>
                 <button className="mobile-room-action invite" onClick={copyInvite}>Invite</button>
                 {canControl && state?.videoId && <button className="remove-video-btn" onClick={removeVideo}>Stop sharing</button>}
-                <button className="mobile-room-action leave" onClick={leaveRoom}>Leave</button>
+                <button className="mobile-room-action leave" onClick={leaveRoom}>{isHost ? "End Room" : "Leave Room"}</button>
               </div>
             )}
             <div className="video-wrap">
@@ -981,6 +1250,7 @@ export default function App() {
                 currentVideoTitle={state?.title}
                 roomId={room.id}
                 userId={room.userId}
+                sessionToken={localStorage.getItem(`syncplay-session-${room.id}`) || ""}
                 onPlay={playVideo}
               />
             </div>}
@@ -1056,7 +1326,7 @@ export default function App() {
               <button type="button" className="landscape-room-code" onClick={copyRoomCode} aria-label="Copy room code">{room?.id}</button>
               <button type="button" className="landscape-room-action" onClick={copyInvite} aria-label="Copy room invite">Invite</button>
               {canControl && state?.videoId && <button type="button" className="landscape-room-action stop-sharing" onClick={removeVideo} aria-label="Stop sharing">Stop</button>}
-              <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>Leave</button>
+              <button type="button" className="landscape-room-action leave" onClick={leaveRoom}>{isHost ? "End Room" : "Leave"}</button>
             </div>
             {isMobilePortrait && (
               <div className="portrait-shared-content">
@@ -1068,6 +1338,7 @@ export default function App() {
                   currentVideoTitle={state?.title}
                   roomId={room.id}
                   userId={room.userId}
+                  sessionToken={localStorage.getItem(`syncplay-session-${room.id}`) || ""}
                   onPlay={playVideo}
                 />}
                 {mobilePanelTab === "people" && <RoomPanel
@@ -1075,6 +1346,7 @@ export default function App() {
                   hostLeft={!!room && !room.hostId}
                   people={room?.participants || []}
                   isHost={isHost}
+                  exitLabel={isHost ? "End Room" : "Leave room"}
                   playbackControllers={room?.playbackControllers || []}
                   onTogglePlaybackAccess={togglePlaybackAccess}
                   onCopy={copyInvite}
@@ -1115,6 +1387,7 @@ export default function App() {
               hostLeft={!!room && !room.hostId}
               people={room?.participants || []}
               isHost={isHost}
+              exitLabel={isHost ? "End Room" : "Leave room"}
               playbackControllers={room?.playbackControllers || []}
               onTogglePlaybackAccess={togglePlaybackAccess}
               onCopy={copyInvite}
@@ -1146,6 +1419,30 @@ export default function App() {
           subject to YouTube's embed and autoplay restrictions.
         </p>
       </main>
+      {reconnectPrompt && !endConfirmationOpen && (
+        <div className="room-dialog-backdrop" role="presentation">
+          <section className="room-dialog" role="dialog" aria-modal="true" aria-labelledby="reconnect-title">
+            <h2 id="reconnect-title">You're currently in a room. Do you want to reconnect?</h2>
+            <p>Reconnect to room {reconnectPrompt.roomId} with your existing {reconnectPrompt.isHost === null ? "member" : reconnectPrompt.isHost ? "Host" : "Guest"} session?</p>
+            <div className="room-dialog-actions">
+              <button className="btn primary" onClick={rejoinPendingRoom} disabled={roomBusy}>{roomBusy ? "Reconnecting…" : "Rejoin Room"}</button>
+              <button className="btn" onClick={leavePendingRoom} disabled={roomBusy}>Leave Room</button>
+            </div>
+          </section>
+        </div>
+      )}
+      {endConfirmationOpen && (
+        <div className="room-dialog-backdrop" role="presentation">
+          <section className="room-dialog" role="alertdialog" aria-modal="true" aria-labelledby="end-room-title">
+            <h2 id="end-room-title">End this room?</h2>
+            <p>Ending this room will disconnect all participants and permanently close this room.</p>
+            <div className="room-dialog-actions">
+              <button className="btn" onClick={() => { setEndConfirmationOpen(false); setEndTarget(null); }} disabled={roomBusy}>Cancel</button>
+              <button className="btn end-room-confirm" onClick={confirmEndRoom} disabled={roomBusy}>{roomBusy ? "Ending…" : "End Room"}</button>
+            </div>
+          </section>
+        </div>
+      )}
       {toast && (
         <div className="toast" role="status">
           {toast}

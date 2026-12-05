@@ -4,6 +4,7 @@ export function RoomPanel({
   hostLeft,
   people,
   isHost,
+  exitLabel,
   playbackControllers = [],
   onTogglePlaybackAccess,
   onCopy,
@@ -30,7 +31,7 @@ export function RoomPanel({
           Copy invite
         </button>
       </div>
-      {room && <button className="leave-room-btn" onClick={onLeave}>Leave room</button>}
+      {room && <button className="leave-room-btn" onClick={onLeave}>{exitLabel || (isHost ? "End Room" : "Leave room")}</button>}
       {joinOpen && (
         <div className="join-panel">
           <input

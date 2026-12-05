@@ -11,7 +11,7 @@ const writeStorage = (key, value) => {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Storage unavailable or full. */ }
 };
 
-export default function VideoSearch({ canControl, playerReady = true, isHost, currentVideoId, currentVideoTitle, roomId, userId, onPlay }) {
+export default function VideoSearch({ canControl, playerReady = true, isHost, currentVideoId, currentVideoTitle, roomId, userId, sessionToken, onPlay }) {
   const [query, setQuery] = useState("");
   const [videos, setVideos] = useState([]);
   const [nextPageToken, setNextPageToken] = useState("");
@@ -45,7 +45,9 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
       return;
     }
     try {
-      const data = await request(`youtube/search?${params}`);
+      const data = await request(`youtube/search?${params}`, {
+        headers: { "x-syncplay-session": sessionToken || "" },
+      });
       if (id !== requestId.current) return;
       cache[cacheKey] = { data, savedAt: Date.now() };
       writeStorage(CACHE_KEY, cache);

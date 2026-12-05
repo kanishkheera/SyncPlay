@@ -10,9 +10,9 @@ const roomLockTails =
   (globalThis.__syncplayRoomLockTails = new Map());
 const relatedCache =
   globalThis.__syncplayRelated || (globalThis.__syncplayRelated = new Map());
-const PRESENCE_TIMEOUT_MS = 60_000;
 const PRESENCE_WRITE_INTERVAL_MS = 10_000;
 const OWNER_ROOM_TTL_SECONDS = 30 * 24 * 60 * 60;
+const ENDED_ROOM_TTL_SECONDS = 24 * 60 * 60;
 const PLAYBACK_RATES = new Set([0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]);
 const clean = (v, max) =>
   String(v ?? "")
@@ -20,6 +20,14 @@ const clean = (v, max) =>
     .trim()
     .slice(0, max);
 const id = () => randomBytes(3).toString("hex").toUpperCase();
+const newSessionToken = () => randomBytes(32).toString("hex");
+function hasMemberSession(room, userId, token, includeEnded = false) {
+  if (!userId || typeof token !== "string" || token.length < 32) return false;
+  const participant = room.participants?.find((item) => item.id === userId);
+  if (participant?.sessionToken === token) return true;
+  return includeEnded && room.status === "ended" && room.endedMembers?.[userId] === token;
+}
+const sessionFrom = (req) => req.body?.sessionToken || req.headers?.["x-syncplay-session"] || "";
 
 async function redis(command) {
   const url = process.env.UPSTASH_REDIS_REST_URL,
@@ -117,6 +125,7 @@ async function readRoom(roomId) {
       ? JSON.parse(result)
       : null;
   if (room) {
+    room.status ||= "active";
     room.playback ||= emptyPlayback();
     room.playback.playbackRate = PLAYBACK_RATES.has(Number(room.playback.playbackRate))
       ? Number(room.playback.playbackRate)
@@ -140,14 +149,6 @@ async function readOwnerRoom(ownerId) {
       ? JSON.parse(result)
       : null;
 }
-async function writeOwnerRoom(ownerId, mapping) {
-  ownerRooms.set(ownerId, mapping);
-  await redis([
-    "SET",
-    `syncplay:owner:${ownerId}`,
-    JSON.stringify(mapping),
-  ]);
-}
 async function writeRoom(room) {
   memory.set(room.id, room);
   const stored = await redis([
@@ -158,6 +159,31 @@ async function writeRoom(room) {
     room.ownerId ? OWNER_ROOM_TTL_SECONDS : 86400,
   ]);
   return stored;
+}
+async function createRoomAtomic(room) {
+  const ownerKey = room.ownerId ? `syncplay:owner:${room.ownerId}` : "";
+  const mapping = JSON.stringify({ roomId: room.id, userId: room.hostId });
+  if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN) {
+    if (memory.has(room.id)) return false;
+    memory.set(room.id, room);
+    if (room.ownerId) ownerRooms.set(room.ownerId, { roomId: room.id, userId: room.hostId });
+    return true;
+  }
+  const result = await redis([
+    "EVAL",
+    "if redis.call('exists', KEYS[1]) == 1 then return 0 end; redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2]); if ARGV[3] ~= '' then redis.call('set', KEYS[2], ARGV[3], 'EX', ARGV[4]) end; return 1",
+    room.ownerId ? 2 : 1,
+    `syncplay:room:${room.id}`,
+    ...(room.ownerId ? [ownerKey] : []),
+    JSON.stringify(room),
+    room.ownerId ? OWNER_ROOM_TTL_SECONDS : 86400,
+    room.ownerId ? mapping : "",
+    OWNER_ROOM_TTL_SECONDS,
+  ]);
+  if (Number(result) !== 1) return false;
+  memory.set(room.id, room);
+  if (room.ownerId) ownerRooms.set(room.ownerId, { roomId: room.id, userId: room.hostId });
+  return true;
 }
 export async function writePlaybackRoom(room, expectedRevision) {
   const url = process.env.UPSTASH_REDIS_REST_URL;
@@ -195,65 +221,20 @@ async function saveMessage(roomId, message) {
     if (room) (room.messages ||= []).unshift(message);
   }
 }
-async function clearRoomMessages(room) {
-  delete room.messages;
-  await redis(["DEL", `syncplay:messages:${room.id}`]);
-}
 function pruneParticipants(room) {
-  const now = Date.now();
-  const departed = room.participants.filter((p) => now - p.seenAt >= PRESENCE_TIMEOUT_MS);
-  room.participants = room.participants.filter((p) => now - p.seenAt < PRESENCE_TIMEOUT_MS);
-  room.playbackControllers = (room.playbackControllers || []).filter((id) =>
-    room.participants.some((participant) => participant.id === id),
-  );
-  if (departed.some((p) => p.id === room.hostId)) {
-    promoteHost(room);
-  }
-  room.participants = room.participants.map((p) => ({
-    ...p,
-    isHost: p.id === room.hostId,
-  }));
-  return departed;
-}
-function promoteHost(room) {
-  const nextHost = [...room.participants].sort(
-    (a, b) => a.seenAt - b.seenAt,
-  )[0];
-  room.hostId = nextHost?.id || null;
-  room.participants = room.participants.map((participant) => ({
+  // A missed heartbeat means temporarily disconnected, not departed.
+  room.participants = (room.participants || []).map((participant) => ({
     ...participant,
     isHost: participant.id === room.hostId,
   }));
-  if (room.playback) {
-    const now = Date.now();
-    room.playback = {
-      ...room.playback,
-      videoId: null,
-      title: "Nothing playing yet",
-      time: 0,
-      playing: false,
-      playbackRate: 1,
-      updatedBy: null,
-      updatedAt: now,
-      sessionId: randomBytes(12).toString("hex"),
-      sessionVersion: (Number(room.playback.sessionVersion) || 0) + 1,
-      revision: (Number(room.playback.revision) || 0) + 1,
-      clientSequences: {},
-    };
-  }
+  return [];
 }
 function removeParticipant(room, userId) {
   const departed = room.participants.filter((p) => p.id === userId);
+  if (userId === room.hostId) return [];
   room.participants = room.participants.filter((p) => p.id !== userId);
   room.playbackControllers = (room.playbackControllers || []).filter((id) => id !== userId);
-  if (departed.some((p) => p.id === room.hostId)) {
-    promoteHost(room);
-  } else {
-    room.participants = room.participants.map((p) => ({
-      ...p,
-      isHost: p.id === room.hostId,
-    }));
-  }
+  room.participants = room.participants.map((p) => ({ ...p, isHost: p.id === room.hostId }));
   return departed;
 }
 async function announceDepartures(roomId, participants) {
@@ -262,9 +243,7 @@ async function announceDepartures(roomId, participants) {
       id: `${Date.now()}-${randomBytes(3).toString("hex")}`,
       kind: "system",
       name: "SyncPlay",
-      text: participant.isHost
-        ? `Host ${participant.name} left the room. The next listener can control playback.`
-        : `${participant.name} left the room`,
+      text: `${participant.name} left the room`,
       at: Date.now(),
     });
   }
@@ -285,7 +264,9 @@ function json(res, status, data) {
   res.status(status).json(data);
 }
 function publicRoom(room) {
-  const { ownerId, ...visibleRoom } = room;
+  const { ownerId, joinRequests, ...visibleRoom } = room;
+  visibleRoom.participants = (visibleRoom.participants || []).map(({ sessionToken, ...participant }) => participant);
+  delete visibleRoom.endedMembers;
   if (visibleRoom.playback) visibleRoom.playback = publicPlayback(visibleRoom.playback);
   return visibleRoom;
 }
@@ -331,7 +312,7 @@ export default async function handler(req, res) {
       : requestOrigin,
   );
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-SyncPlay-Session");
   if (req.method === "OPTIONS") return res.status(204).end();
   let releaseLock;
   try {
@@ -365,11 +346,11 @@ export default async function handler(req, res) {
       if (/^[A-Z0-9]{6}$/.test(target)) lockKey = `room:${target}`;
     } else if (
       parts[0] === "rooms" &&
-      ["leave", "chat", "playback", "controllers", "heartbeat"].includes(parts[2]) &&
+      (parts[1] === "reconnect" || ["leave", "end", "chat", "playback", "controllers", "heartbeat"].includes(parts[2])) &&
       method === "POST"
     ) {
-      const roomId = String(parts[1] || "").toUpperCase();
-      if (/^[A-Z0-9]{6}$/.test(roomId)) lockKey = `room:${roomId}`;
+      const target = String(parts[1] === "reconnect" ? req.body?.roomId : parts[1] || "").toUpperCase();
+      if (/^[A-Z0-9]{6}$/.test(target)) lockKey = `room:${target}`;
     }
     if (lockKey) releaseLock = await acquireLock(lockKey);
     if (parts[0] === 'youtube' && parts[1] === 'search' && method === 'GET') {
@@ -384,7 +365,8 @@ export default async function handler(req, res) {
       if (!/^[A-Z0-9]{6}$/.test(roomId) || !userId)
         return json(res, 400, { error: 'Join a room before searching for videos.' });
       const searchRoom = await readRoom(roomId);
-      if (!searchRoom || !searchRoom.participants.some((participant) => participant.id === userId))
+      if (!searchRoom || !searchRoom.participants.some((participant) => participant.id === userId) ||
+          !hasMemberSession(searchRoom, userId, sessionFrom(req)))
         return json(res, 403, { error: 'Join the room before searching for videos.' });
       const activeControllerId = searchRoom.playbackControllers?.[0] || "";
       const canSearch = userId === searchRoom.hostId || userId === activeControllerId;
@@ -452,9 +434,7 @@ export default async function handler(req, res) {
         const mapping = await readOwnerRoom(ownerId);
         if (mapping?.roomId && mapping?.userId) {
           const existingRoom = await readRoom(mapping.roomId);
-          if (existingRoom?.ownerId === ownerId) {
-            await clearRoomMessages(existingRoom);
-            existingRoom.playbackControllers = [];
+          if (existingRoom?.ownerId === ownerId && existingRoom.status !== "ended") {
             const now = Date.now();
             let owner = existingRoom.participants.find(
               (participant) => participant.id === mapping.userId,
@@ -470,6 +450,7 @@ export default async function handler(req, res) {
             }
             owner.name = hostName;
             owner.seenAt = now;
+            owner.sessionToken ||= newSessionToken();
             existingRoom.hostId = owner.id;
             existingRoom.participants = existingRoom.participants.map(
               (participant) => ({
@@ -481,31 +462,32 @@ export default async function handler(req, res) {
             return json(res, 200, {
               room: publicRoom(existingRoom),
               userId: mapping.userId,
+              sessionToken: owner.sessionToken,
               serverNow: Date.now(),
             });
           }
         }
       }
       let roomId = id();
-      while (await readRoom(roomId)) roomId = id();
-      const userId = randomBytes(12).toString("hex"),
-        participant = {
-          id: userId,
-          name: hostName,
-          isHost: true,
-          seenAt: Date.now(),
+      let userId;
+      let room;
+      do {
+        if (await readRoom(roomId)) { roomId = id(); continue; }
+        userId = randomBytes(12).toString("hex");
+        room = {
+          id: roomId,
+          ownerId: ownerId || null,
+          status: "active",
+          hostId: userId,
+          participants: [{ id: userId, name: hostName, isHost: true, seenAt: Date.now(), sessionToken: newSessionToken() }],
+          playbackControllers: [],
+          joinRequests: {},
+          playback: emptyPlayback(),
         };
-      const room = {
-        id: roomId,
-        ownerId: ownerId || null,
-        hostId: userId,
-        participants: [participant],
-        playbackControllers: [],
-        playback: emptyPlayback(),
-      };
-      await writeRoom(room);
-      if (ownerId) await writeOwnerRoom(ownerId, { roomId, userId });
-      return json(res, 201, { room: publicRoom(room), userId, serverNow: Date.now() });
+        if (await createRoomAtomic(room)) break;
+        roomId = id();
+      } while (true);
+      return json(res, 201, { room: publicRoom(room), userId, sessionToken: room.participants[0].sessionToken, serverNow: Date.now() });
     }
     const roomId = String(parts[1] || "").toUpperCase();
     if (parts[1] === "join" && method === "POST") {
@@ -522,38 +504,90 @@ export default async function handler(req, res) {
         return json(res, 404, {
           error: "Room not found. Ask the host to create a room first.",
         });
-      const returningId = clean(req.body?.userId, 64);
-      const departed = pruneParticipants(room);
-      const returningUser = returningId
-        ? room.participants.find((p) => p.id === returningId)
-        : null;
-      if (returningUser) {
-        returningUser.name = guestName;
-        returningUser.seenAt = Date.now();
-        await writeRoom(room);
-        await announceDepartures(room.id, departed);
-        return json(res, 200, {
-          room: publicRoom(room),
-          userId: returningUser.id,
-          serverNow: Date.now(),
-        });
+      if (room.status === "ended")
+        return json(res, 410, { error: "This room has ended. Ask the host for a new room." });
+      // Pre-session guest records cannot authenticate after upgrade. Remove those
+      // obsolete memberships atomically with this join so rejoining cannot duplicate them.
+      const legacyGuestIds = new Set(room.participants
+        .filter((participant) => participant.id !== room.hostId && !participant.sessionToken)
+        .map((participant) => participant.id));
+      if (legacyGuestIds.size) {
+        room.participants = room.participants.filter((participant) => !legacyGuestIds.has(participant.id));
+        room.playbackControllers = (room.playbackControllers || []).filter((memberId) => !legacyGuestIds.has(memberId));
+        room.joinRequests = Object.fromEntries(Object.entries(room.joinRequests || {})
+          .filter(([, memberId]) => !legacyGuestIds.has(memberId)));
       }
+      const joinRequestId = clean(req.body?.joinRequestId, 64);
+      if (!/^[a-zA-Z0-9_-]{16,64}$/.test(joinRequestId))
+        return json(res, 400, { error: "Could not validate this join request. Please try again." });
+      room.joinRequests ||= {};
+      const previousUserId = room.joinRequests[joinRequestId];
+      const previousParticipant = room.participants.find((participant) => participant.id === previousUserId);
+      if (previousParticipant) {
+        previousParticipant.name = guestName;
+        previousParticipant.seenAt = Date.now();
+        await writeRoom(room);
+        return json(res, 200, { room: publicRoom(room), userId: previousParticipant.id, sessionToken: previousParticipant.sessionToken, serverNow: Date.now() });
+      }
+      pruneParticipants(room);
       const userId = randomBytes(12).toString("hex");
+      const memberSessionToken = newSessionToken();
       room.participants.push({
         id: userId,
         name: guestName,
         isHost: false,
         seenAt: Date.now(),
+        sessionToken: memberSessionToken,
       });
+      room.joinRequests[joinRequestId] = userId;
       await writeRoom(room);
-      await announceDepartures(room.id, departed);
-      return json(res, 200, { room: publicRoom(room), userId, serverNow: Date.now() });
+      return json(res, 200, { room: publicRoom(room), userId, sessionToken: memberSessionToken, serverNow: Date.now() });
+    }
+    if (parts[1] === "reconnect" && method === "POST") {
+      const target = String(req.body?.roomId || "").toUpperCase();
+      if (!/^[A-Z0-9]{6}$/.test(target)) return json(res, 400, { error: "Enter a valid six character room code." });
+      const room = await readRoom(target);
+      if (!room) {
+        const ended = await redis(["GET", `syncplay:ended:${target}`]);
+        return ended
+          ? json(res, 410, { error: "The host has ended the room." })
+          : json(res, 404, { error: "Room not found. Ask the host to create a room first." });
+      }
+      if (room.status === "ended") return json(res, 410, { error: "The host has ended the room." });
+      const userId = clean(req.body?.userId, 64);
+      let participant = room.participants.find((item) => item.id === userId);
+      const ownerId = clean(req.body?.ownerId, 64);
+      const ownerMapping = room.ownerId && ownerId === room.ownerId
+        ? await readOwnerRoom(room.ownerId)
+        : null;
+      const verifiedOwner = ownerMapping?.roomId === target && ownerMapping?.userId === userId;
+      if (verifiedOwner) {
+        if (!participant) {
+          participant = { id: userId, name: clean(req.body?.name, 24) || "Host", seenAt: Date.now() };
+          room.participants.push(participant);
+        }
+        // Recover legacy rooms using the private owner mapping, not the client role.
+        participant.sessionToken ||= newSessionToken();
+        participant.seenAt = Date.now();
+        room.hostId = userId;
+        room.participants = room.participants.map((person) => ({ ...person, isHost: person.id === userId }));
+        await writeRoom(room);
+        return json(res, 200, { room: publicRoom(room), userId, sessionToken: participant.sessionToken, serverNow: Date.now() });
+      }
+      if (!participant) return json(res, 403, { error: "This room session is no longer active. Join as a guest instead." });
+      if (!hasMemberSession(room, userId, sessionFrom(req))) return json(res, 403, { error: "Room session validation failed. Please join again." });
+      participant.seenAt = Date.now();
+      await writeRoom(room);
+      return json(res, 200, { room: publicRoom(room), userId, sessionToken: participant.sessionToken, serverNow: Date.now() });
     }
     if (!/^[A-Z0-9]{6}$/.test(roomId))
       return json(res, 400, { error: "Invalid room code." });
     if (parts[2] === "messages" && method === "GET") {
       const room = await readRoom(roomId);
       if (!room) return json(res, 404, { error: "Room not found." });
+      const messageUserId = String(req.query.userId || "");
+      if (!hasMemberSession(room, messageUserId, sessionFrom(req)))
+        return json(res, room.status === "ended" ? 410 : 403, { error: room.status === "ended" ? "The host has ended the room." : "Join the room before reading messages." });
       const { messages, cursor } = await messagesAfter(
         roomId,
         String(req.query.after || ""),
@@ -562,24 +596,75 @@ export default async function handler(req, res) {
     }
     const room = await readRoom(roomId);
     if (!room) return json(res, 404, { error: "Room not found." });
-    if (parts[2] === "leave" && method === "POST") {
-      const userId = String(req.query.userId || req.body?.userId || "");
-      if (!room.participants.some((participant) => participant.id === userId))
-        return json(res, 403, { error: "You are not a member of this room." });
-      if (userId === room.hostId && room.playback) {
-        room.playback = {
+    if (parts[2] === "end" && method === "POST") {
+      const userId = clean(req.body?.userId, 64);
+      const ownerId = clean(req.body?.ownerId, 64);
+      if (userId !== room.hostId || (room.ownerId && ownerId !== room.ownerId) ||
+          !hasMemberSession(room, userId, sessionFrom(req), true))
+        return json(res, 403, { error: "Only the host can end this room." });
+      if (room.status === "ended") return json(res, 200, { ok: true, ended: true, alreadyEnded: true });
+      const now = Date.now();
+      const endedRoom = {
+        ...room,
+        status: "ended",
+        endedAt: now,
+        endedMembers: Object.fromEntries((room.participants || []).map((participant) => [participant.id, participant.sessionToken])),
+        participants: [],
+        playbackControllers: [],
+        joinRequests: {},
+        playback: {
           ...room.playback,
           videoId: null,
           title: "Nothing playing yet",
           time: 0,
           playing: false,
           updatedBy: userId,
-          updatedAt: Date.now(),
-        };
+          updatedAt: now,
+          sessionId: randomBytes(12).toString("hex"),
+          sessionVersion: (Number(room.playback?.sessionVersion) || 0) + 1,
+          revision: (Number(room.playback?.revision) || 0) + 1,
+          clientSequences: {},
+        },
+      };
+      const raw = JSON.stringify(endedRoom);
+      const committed = await redis([
+        "EVAL",
+        "local raw = redis.call('get', KEYS[1]); if not raw then return 0 end; local room = cjson.decode(raw); if room.hostId ~= ARGV[1] then return 0 end; if room.ownerId and room.ownerId ~= cjson.null and room.ownerId ~= ARGV[2] then return 0 end; if room.status == 'ended' then return 2 end; local valid = false; for _, p in ipairs(room.participants or {}) do if p.id == ARGV[1] and p.sessionToken == ARGV[6] then valid = true end end; if not valid then return 0 end; redis.call('set', KEYS[1], ARGV[3], 'EX', ARGV[4]); redis.call('set', KEYS[2], ARGV[5], 'EX', ARGV[4]); return 1",
+        2,
+        `syncplay:room:${roomId}`,
+        `syncplay:ended:${roomId}`,
+        userId,
+        ownerId,
+        raw,
+        ENDED_ROOM_TTL_SECONDS,
+        JSON.stringify({ endedAt: now, hostId: userId }),
+        sessionFrom(req),
+      ]);
+      if (committed === null) {
+        endedRoom.status = "ended";
+        await writeRoom(endedRoom);
+      } else if (Number(committed) === 0) {
+        const latest = await readRoom(roomId);
+        if (latest?.status === "ended") return json(res, 200, { ok: true, ended: true, alreadyEnded: true });
+        return json(res, 403, { error: "Only the host can end this room." });
       }
+      memory.set(roomId, endedRoom);
+      return json(res, 200, { ok: true, ended: true });
+    }
+    if (room.status === "ended" && !["state", "end"].includes(parts[2]))
+      return json(res, 410, { error: "The host has ended the room.", ended: true });
+    if (parts[2] === "leave" && method === "POST") {
+      const userId = String(req.query.userId || req.body?.userId || "");
+      if (!room.participants.some((participant) => participant.id === userId))
+        return json(res, 403, { error: "You are not a member of this room." });
+      if (userId === room.hostId)
+        return json(res, 403, { error: "The host cannot leave the room. Use End Room instead." });
+      if (!hasMemberSession(room, userId, sessionFrom(req)))
+        return json(res, 403, { error: "Room session validation failed." });
       const departed = removeParticipant(room, userId);
       if (!departed.length)
         return json(res, 403, { error: "You are not a member of this room." });
+      room.joinRequests = Object.fromEntries(Object.entries(room.joinRequests || {}).filter(([, memberId]) => memberId !== userId));
       if (!room.participants.length) {
         if (room.ownerId) {
           if (room.playback)
@@ -607,7 +692,7 @@ export default async function handler(req, res) {
     if (parts[2] === "heartbeat" && method === "POST") {
       const userId = String(req.body?.userId || "");
       const participant = room.participants.find((x) => x.id === userId);
-      if (!participant)
+      if (!participant || !hasMemberSession(room, userId, sessionFrom(req)))
         return json(res, 403, { error: "You are no longer a member of this room. Rejoin to continue." });
       const originalRoster = room.participants
         .map((participant) => participant.id)
@@ -618,9 +703,7 @@ export default async function handler(req, res) {
         presenceChanged = true;
       }
       const departed = pruneParticipants(room);
-      const rosterChanged =
-        originalRoster !==
-        room.participants.map((participant) => participant.id).join(",");
+      const rosterChanged = originalRoster !== room.participants.map((participant) => participant.id).join(",");
       if (presenceChanged || departed.length || rosterChanged) {
         await writeRoom(room);
         await announceDepartures(roomId, departed);
@@ -628,11 +711,14 @@ export default async function handler(req, res) {
       return json(res, 200, { ok: true, serverNow: Date.now() });
     }
     if (parts[2] === "state" && method === "GET") {
+      const userId = String(req.query.userId || "");
+      if (!hasMemberSession(room, userId, sessionFrom(req), true))
+        return json(res, room.status === "ended" ? 410 : 403, { error: room.status === "ended" ? "The host has ended the room." : "Join the room to read its state." });
       return json(res, 200, { room: publicRoom(room), serverNow: Date.now() });
     }
     if (parts[2] === "chat" && method === "POST") {
       const user = room.participants.find((p) => p.id === req.body?.userId);
-      if (!user)
+      if (!user || !hasMemberSession(room, user.id, sessionFrom(req)))
         return json(res, 403, { error: "Join this room before chatting." });
       const text = clean(req.body?.text, 240);
       if (!text) return json(res, 400, { error: "Message is empty." });
@@ -647,7 +733,7 @@ export default async function handler(req, res) {
       return json(res, 200, { ok: true, message });
     }
     if (parts[2] === "controllers" && method === "POST") {
-      if (req.body?.userId !== room.hostId)
+      if (req.body?.userId !== room.hostId || !hasMemberSession(room, room.hostId, sessionFrom(req)))
         return json(res, 403, { error: "Only the host can grant playback access." });
       const targetUserId = String(req.body?.targetUserId || "");
       if (!room.participants.some((participant) => participant.id === targetUserId))
@@ -665,6 +751,8 @@ export default async function handler(req, res) {
       const userId = String(req.body?.userId || "");
       if (!room.participants.some((participant) => participant.id === userId))
         return json(res, 403, { error: "Join this room before controlling playback." });
+      if (!hasMemberSession(room, userId, sessionFrom(req)))
+        return json(res, 403, { error: "Room session validation failed." });
       const activeControllerId = room.playbackControllers?.[0] || "";
       const canControl = userId === room.hostId || userId === activeControllerId;
       if (!canControl)

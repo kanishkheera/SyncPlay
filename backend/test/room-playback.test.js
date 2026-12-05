@@ -18,14 +18,31 @@ after(() => {
 });
 
 async function call(method, route, { body = {}, query = {} } = {}) {
+  const sessions = call.sessions || (call.sessions = new Map());
+  call.sequence = (call.sequence || 0) + 1;
+  const requestBody = { ...body };
+  const requestQuery = { ...query };
+  const requestHeaders = {};
+  const routeParts = route.split("/");
+  const roomIdFromPath = routeParts[0] === "rooms" && routeParts.length > 2 ? routeParts[1] : "";
+  if (route === "rooms/join" && !requestBody.joinRequestId)
+    requestBody.joinRequestId = `test-join-request-${String(call.sequence).padStart(12, "0")}`;
+  if (requestBody.userId && !requestBody.sessionToken)
+    requestBody.sessionToken = sessions.get(requestBody.userId) || "";
+  if (requestBody.targetUserId && !requestBody.sessionToken && requestBody.userId)
+    requestBody.sessionToken = sessions.get(requestBody.userId) || "";
+  if (roomIdFromPath) {
+    const userId = requestQuery.userId || requestBody.userId;
+    if (userId) requestHeaders["x-syncplay-session"] = sessions.get(userId) || "";
+  }
   const headers = {};
   let statusCode = 200;
   let payload;
   const req = {
     method,
-    headers: {},
-    query: { route: route.split("/"), ...query },
-    body,
+    headers: requestHeaders,
+    query: { route: routeParts, ...requestQuery },
+    body: requestBody,
   };
   const res = {
     setHeader(name, value) { headers[name] = value; },
@@ -34,6 +51,11 @@ async function call(method, route, { body = {}, query = {} } = {}) {
     end() {},
   };
   await handler(req, res);
+  if (payload?.userId && payload?.sessionToken) sessions.set(payload.userId, payload.sessionToken);
+  if (payload?.room?.participants) {
+    for (const participant of payload.room.participants)
+      if (participant.sessionToken) sessions.set(participant.id, participant.sessionToken);
+  }
   return { statusCode, payload, headers };
 }
 
@@ -86,6 +108,195 @@ test("joining an active room returns its authoritative playback snapshot", async
   assert.ok(Number.isFinite(joined.payload.serverNow));
 });
 
+test("a repeated join request reuses its guest identity and preserves the guest role", async () => {
+  const { roomId, hostId } = await createRoom();
+  const body = { name: "Guest", roomId, joinRequestId: "replayed-join-request-00001" };
+  const [first, retry] = await Promise.all([
+    call("POST", "rooms/join", { body }),
+    call("POST", "rooms/join", { body }),
+  ]);
+  assert.equal(first.statusCode, 200);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(first.payload.userId, retry.payload.userId);
+  const state = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
+  assert.equal(state.payload.room.participants.filter((person) => person.id === first.payload.userId).length, 1);
+  assert.equal(state.payload.room.participants.find((person) => person.id === first.payload.userId).isHost, false);
+});
+
+test("repeating an owner room creation returns the same host session and does not duplicate membership", async () => {
+  const ownerId = "stable-owner-session-for-test-0001";
+  const first = await call("POST", "rooms/create", { body: { name: "Host", ownerId } });
+  const retry = await call("POST", "rooms/create", { body: { name: "Host", ownerId } });
+  assert.equal(first.statusCode, 201);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.payload.room.id, first.payload.room.id);
+  assert.equal(retry.payload.userId, first.payload.userId);
+  assert.equal(retry.payload.sessionToken, first.payload.sessionToken);
+  assert.equal(retry.payload.room.participants.length, 1);
+  assert.equal(retry.payload.room.participants[0].isHost, true);
+});
+
+test("a fresh join replaces obsolete pre-session guest memberships instead of duplicating them", async () => {
+  const { roomId, hostId } = await createRoom();
+  const legacyGuest = await call("POST", "rooms/join", { body: { name: "Legacy", roomId } });
+  const storedRoom = globalThis.__syncplayRooms.get(roomId);
+  delete storedRoom.participants.find((person) => person.id === legacyGuest.payload.userId).sessionToken;
+  storedRoom.playbackControllers = [legacyGuest.payload.userId];
+
+  const replacement = await call("POST", "rooms/join", { body: { name: "Legacy", roomId } });
+  assert.equal(replacement.statusCode, 200);
+  const state = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
+  assert.equal(state.payload.room.participants.filter((person) => person.name === "Legacy").length, 1);
+  assert.equal(state.payload.room.participants.find((person) => person.id === replacement.payload.userId).isHost, false);
+  assert.deepEqual(state.payload.room.playbackControllers, []);
+});
+
+test("a guest can leave without removing the host or another guest", async () => {
+  const { roomId, hostId } = await createRoom();
+  const guestOne = await call("POST", "rooms/join", { body: { name: "One", roomId } });
+  const guestTwo = await call("POST", "rooms/join", { body: { name: "Two", roomId } });
+  const hostLeave = await call("POST", `rooms/${roomId}/leave`, { body: { userId: hostId } });
+  assert.equal(hostLeave.statusCode, 403);
+  const forgedLeave = await call("POST", `rooms/${roomId}/leave`, {
+    body: { userId: guestTwo.payload.userId, sessionToken: call.sessions.get(guestOne.payload.userId) },
+  });
+  assert.equal(forgedLeave.statusCode, 403);
+  const left = await call("POST", `rooms/${roomId}/leave`, { body: { userId: guestOne.payload.userId } });
+  assert.equal(left.statusCode, 200);
+  const state = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
+  assert.deepEqual(state.payload.room.participants.map((person) => person.id), [hostId, guestTwo.payload.userId]);
+  const messages = await call("GET", `rooms/${roomId}/messages`, { query: { userId: hostId } });
+  assert.ok(messages.payload.messages.some((message) => message.kind === "system" && message.text === "One left the room"));
+});
+
+test("only the host can atomically end a room and ended rooms reject join, reconnect, and playback", async () => {
+  const { roomId, hostId } = await createRoom();
+  const guest = await call("POST", "rooms/join", { body: { name: "Guest", roomId } });
+  const denied = await call("POST", `rooms/${roomId}/end`, { body: { userId: guest.payload.userId } });
+  assert.equal(denied.statusCode, 403);
+
+  const ended = await call("POST", `rooms/${roomId}/end`, { body: { userId: hostId } });
+  assert.equal(ended.statusCode, 200);
+  const repeated = await call("POST", `rooms/${roomId}/end`, { body: { userId: hostId } });
+  assert.equal(repeated.statusCode, 200);
+  assert.equal(repeated.payload.ended, true);
+  const state = await call("GET", `rooms/${roomId}/state`, { query: { userId: guest.payload.userId } });
+  assert.equal(state.payload.room.status, "ended");
+  assert.equal(state.payload.room.participants.length, 0);
+  assert.equal(state.payload.room.playback.playing, false);
+  assert.equal((await call("POST", "rooms/join", { body: { name: "New", roomId } })).statusCode, 410);
+  assert.equal((await call("POST", "rooms/reconnect", { body: { roomId, userId: guest.payload.userId } })).statusCode, 410);
+  assert.equal((await call("POST", `rooms/${roomId}/playback`, { body: { userId: hostId, action: "play" } })).statusCode, 410);
+});
+
+test("Upstash room creation and termination atomically persist ownership and an ended tombstone", async () => {
+  const previousUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const previousToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const previousFetch = globalThis.fetch;
+  const redisData = new Map();
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis-room-lifecycle.test";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  globalThis.fetch = async (_url, options) => {
+    const command = JSON.parse(options.body);
+    let result = null;
+    if (command[0] === "GET") {
+      result = redisData.get(command[1]) || null;
+    } else if (command[0] === "SET") {
+      const [, key, value, ...optionsList] = command;
+      if (optionsList.includes("NX") && redisData.has(key)) result = null;
+      else { redisData.set(key, value); result = "OK"; }
+    } else if (command[0] === "EVAL" && command[1].includes("exists")) {
+      const count = Number(command[2]);
+      const [roomKey, ownerKey] = command.slice(3, 3 + count);
+      const args = command.slice(3 + count);
+      if (redisData.has(roomKey)) result = 0;
+      else {
+        redisData.set(roomKey, args[0]);
+        if (count === 2) redisData.set(ownerKey, args[2]);
+        result = 1;
+      }
+    } else if (command[0] === "EVAL" && command[1].includes("local valid = false")) {
+      const count = Number(command[2]);
+      const [roomKey, endedKey] = command.slice(3, 3 + count);
+      const [hostId, ownerId, roomJson, _ttl, tombstone, token] = command.slice(3 + count);
+      const current = JSON.parse(redisData.get(roomKey) || "null");
+      if (!current || current.hostId !== hostId) result = 0;
+      else if (current.status === "ended") result = 2;
+      else if (current.ownerId && current.ownerId !== ownerId) result = 0;
+      else if (!current.participants.some((person) => person.id === hostId && person.sessionToken === token)) result = 0;
+      else {
+        redisData.set(roomKey, roomJson);
+        redisData.set(endedKey, tombstone);
+        result = 1;
+      }
+    } else if (command[0] === "EVAL" && command[1].includes("redis.call('del'")) {
+      redisData.delete(command[3]);
+      result = 1;
+    } else {
+      throw new Error(`Unexpected mocked Redis command: ${command[0]}`);
+    }
+    return { ok: true, json: async () => ({ result }) };
+  };
+  try {
+    const created = await call("POST", "rooms/create", {
+      body: { name: "Host", ownerId: "stable-owner-identity-123456" },
+    });
+    assert.equal(created.statusCode, 201);
+    const roomKey = `syncplay:room:${created.payload.room.id}`;
+    const ownerKey = "syncplay:owner:stable-owner-identity-123456";
+    assert.ok(redisData.has(roomKey));
+    assert.equal(JSON.parse(redisData.get(ownerKey)).userId, created.payload.userId);
+
+    const ended = await call("POST", `rooms/${created.payload.room.id}/end`, {
+      body: { userId: created.payload.userId, ownerId: "stable-owner-identity-123456" },
+    });
+    assert.equal(ended.statusCode, 200);
+    assert.equal(JSON.parse(redisData.get(roomKey)).status, "ended");
+    assert.ok(redisData.has(`syncplay:ended:${created.payload.room.id}`));
+    assert.equal((await call("POST", "rooms/join", {
+      body: { roomId: created.payload.room.id, name: "Late guest" },
+    })).statusCode, 410);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+    else process.env.UPSTASH_REDIS_REST_URL = previousUrl;
+    if (previousToken === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    else process.env.UPSTASH_REDIS_REST_TOKEN = previousToken;
+  }
+});
+
+test("reconnect requires the original member session and does not add a second member", async () => {
+  const { roomId, hostId } = await createRoom();
+  const guest = await call("POST", "rooms/join", { body: { name: "Guest", roomId } });
+  const denied = await call("POST", "rooms/reconnect", { body: { roomId, userId: guest.payload.userId, sessionToken: "forged-session-token" } });
+  assert.equal(denied.statusCode, 403);
+  const reconnected = await call("POST", "rooms/reconnect", { body: { roomId, userId: guest.payload.userId } });
+  assert.equal(reconnected.statusCode, 200);
+  const state = await call("GET", `rooms/${roomId}/state`, { query: { userId: hostId } });
+  assert.equal(state.payload.room.participants.filter((person) => person.id === guest.payload.userId).length, 1);
+  assert.equal(state.payload.room.participants.find((person) => person.id === hostId).isHost, true);
+});
+
+test("the private owner mapping restores a legacy host identity without promoting the guest", async () => {
+  const ownerId = "legacy-owner-session-for-test-0002";
+  const created = await call("POST", "rooms/create", { body: { name: "Original host", ownerId } });
+  const roomId = created.payload.room.id;
+  const guest = await call("POST", "rooms/join", { body: { name: "Guest", roomId } });
+  const storedRoom = globalThis.__syncplayRooms.get(roomId);
+  storedRoom.participants = storedRoom.participants.filter((person) => person.id !== created.payload.userId);
+  storedRoom.hostId = guest.payload.userId;
+  storedRoom.participants[0].isHost = true;
+
+  const restored = await call("POST", "rooms/reconnect", {
+    body: { roomId, userId: created.payload.userId, ownerId, sessionToken: "legacy-session-missing" },
+  });
+  assert.equal(restored.statusCode, 200);
+  assert.equal(restored.payload.room.hostId, created.payload.userId);
+  assert.equal(restored.payload.room.participants.find((person) => person.id === created.payload.userId).isHost, true);
+  assert.equal(restored.payload.room.participants.find((person) => person.id === guest.payload.userId).isHost, false);
+  assert.equal(restored.payload.sessionToken.length, 64);
+});
+
 test("members joining or reconnecting after video changes receive the newest session", async () => {
   const { roomId, hostId } = await createRoom();
   const guest = await call("POST", "rooms/join", { body: { name: "Guest", roomId } });
@@ -104,8 +315,7 @@ test("members joining or reconnecting after video changes receive the newest ses
   assert.equal(guestSnapshot.payload.room.playback.sessionId, second.payload.playback.sessionId);
   assert.equal(guestSnapshot.payload.room.playback.videoId, "zyxwvutsrqp");
 
-  await call("POST", `rooms/${roomId}/leave`, { body: { userId: guest.payload.userId } });
-  const reconnected = await call("POST", "rooms/join", {
+  const reconnected = await call("POST", "rooms/reconnect", {
     body: { name: "Guest", roomId, userId: guest.payload.userId },
   });
   assert.equal(reconnected.payload.room.playback.revision, second.payload.playback.revision);
@@ -208,6 +418,8 @@ test("the host retains playback authority when a listener has delegated access",
   });
   assert.equal(hostPause.statusCode, 200);
   assert.equal(hostPause.payload.playback.playing, false);
+  const roles = await call("GET", `rooms/${roomId}/state`, { query: { userId: guestId } });
+  assert.equal(roles.payload.room.participants.find((person) => person.id === guestId).isHost, false);
 });
 
 test("simultaneous authorized video changes cannot replace a newer committed session", async () => {
