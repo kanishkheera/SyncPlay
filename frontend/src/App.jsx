@@ -74,7 +74,9 @@ function useRoom() {
 
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 5000);
+    // Playback state is included in the room snapshot, so refresh it often
+    // enough that remote play/pause actions feel immediate.
+    const timer = setInterval(refresh, 1000);
     const refreshWhenVisible = () => {
       if (!document.hidden) refresh();
     };
@@ -832,6 +834,15 @@ export default function App() {
             {room && (
               <div className="mobile-room-bar">
                 <button className="mobile-room-code" onClick={copyRoomCode}>Room <b>{room.id}</b></button>
+                <button
+                  onClick={() => {
+                    setMobilePanelTab("search");
+                    setMobileSidebarOpen(false);
+                  }}
+                  aria-pressed={mobilePanelTab === "search"}
+                >
+                  ⌕ <span>Search</span>
+                </button>
                 <button
                   onClick={() => {
                     setMobilePanelTab("people");

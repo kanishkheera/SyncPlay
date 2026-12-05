@@ -131,6 +131,19 @@
   .room-main .landscape-feature-tabs .landscape-room-action{font-size:9px}
 }
 
+/* In portrait rooms, the player is a full-screen workspace below the header.
+   The home page intro remains mounted, so take it out of the room layout. */
+@media(max-width:680px) and (orientation:portrait){
+  .topbar{position:fixed;top:0;right:0;left:0;height:66px;min-height:66px;}
+  main.room-main{position:fixed;top:66px;right:0;bottom:0;left:0;width:100%;height:auto;max-width:none;margin:0;padding:0 0 env(safe-area-inset-bottom);overflow:hidden;}
+  .room-main>.heading-row,.room-main>.name-row,.room-main>.join-panel,.room-main>.hint{display:none!important;}
+  .room-main>.layout{display:block;height:100%;min-height:0;margin:0;}
+  .room-main .player-card{height:100%;padding:0 0 calc(54px + env(safe-area-inset-bottom));border:0;border-radius:0;}
+  .room-main.mobile-chat-active .player-card{height:40%;padding:0;}
+  .room-main.mobile-chat-active .side.mobile-chat-open{top:40%;}
+  .room-main.mobile-chat-active .video-wrap{min-height:0;}
+}
+
 .landscape-feature-tabs{display:none}
 .playback-access-btn{flex:none;margin-left:auto;padding:6px 8px;border:1px solid #9565f544;border-radius:8px;background:#9565f514;color:#d9c8ff;font-size:9px;white-space:nowrap}.playback-access-btn.granted{border-color:#54d6a044;background:#54d6a012;color:#72e2b4}
 .search-history{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}.search-history>span{color:var(--muted);font-size:10px}.search-history button{padding:5px 8px;border:1px solid #ffffff12;border-radius:7px;background:#ffffff08;color:#ddd4ef;font-size:10px}.search-history button:hover{border-color:#9565f555;background:#9565f514}
