@@ -1,7 +1,7 @@
 import React from "react";
-export default function Header({ online, name }) {
+export default function Header({ online, name, roomActive = false }) {
   return (
-    <header className="topbar">
+    <header className={`topbar${roomActive ? " room-active" : ""}`}>
       <a className="brand" href="/">
         <span className="logo">♫</span>sync<span>play</span>
       </a>
