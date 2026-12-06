@@ -572,6 +572,47 @@ export default function App() {
   }, [room?.id, room?.participants, room?.userId]);
   const noticeRoomRef = useRef(null);
   const seenMessageIdsRef = useRef(new Set());
+  const notificationAudioRef = useRef(null);
+  const playMessageSound = useCallback(() => {
+    const audio = notificationAudioRef.current;
+    if (!audio || audio.state !== "running") return;
+    const now = audio.currentTime;
+    const oscillator = audio.createOscillator();
+    const gain = audio.createGain();
+    oscillator.type = "sine";
+    oscillator.frequency.setValueAtTime(880, now);
+    oscillator.frequency.setValueAtTime(660, now + 0.09);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.12, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+    oscillator.connect(gain);
+    gain.connect(audio.destination);
+    oscillator.start(now);
+    oscillator.stop(now + 0.23);
+    oscillator.onended = () => {
+      oscillator.disconnect();
+      gain.disconnect();
+    };
+  }, []);
+
+  useEffect(() => {
+    const unlockAudio = () => {
+      if (!notificationAudioRef.current) {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (AudioContextClass) notificationAudioRef.current = new AudioContextClass();
+      }
+      const audio = notificationAudioRef.current;
+      if (audio?.state === "suspended") void audio.resume().catch(() => {});
+    };
+    document.addEventListener("pointerdown", unlockAudio);
+    document.addEventListener("keydown", unlockAudio);
+    return () => {
+      document.removeEventListener("pointerdown", unlockAudio);
+      document.removeEventListener("keydown", unlockAudio);
+      void notificationAudioRef.current?.close?.();
+      notificationAudioRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!mobileSidebarOpen || mobilePanelTab !== "chat") return;
@@ -607,17 +648,19 @@ export default function App() {
       if (seenMessageIdsRef.current.has(message.id)) return false;
       seenMessageIdsRef.current.add(message.id);
       return (
+        message.kind !== "system" &&
         message.userId !== room.userId &&
         message.at >= (joinedAt || Date.now())
       );
     });
     if (incoming.length) {
+      incoming.forEach(() => playMessageSound());
       const chatVisible = mobilePanelTab === "chat" &&
         (isMobilePortrait || mobileSidebarOpen || window.matchMedia("(orientation: landscape)").matches);
       if (!chatVisible)
         setUnreadCount((count) => count + incoming.length);
     }
-  }, [messages, room?.id, room?.userId, joinedAt, mobileSidebarOpen, mobilePanelTab, isMobilePortrait]);
+  }, [messages, room?.id, room?.userId, joinedAt, mobileSidebarOpen, mobilePanelTab, isMobilePortrait, playMessageSound]);
 
   const state = room?.playback;
   const applyPlaybackResponse = (response, roomId = roomRef.current?.id) => {
