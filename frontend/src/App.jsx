@@ -583,12 +583,12 @@ export default function App() {
     oscillator.frequency.setValueAtTime(880, now);
     oscillator.frequency.setValueAtTime(660, now + 0.09);
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.12, now + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+    gain.gain.exponentialRampToValueAtTime(0.9, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
     oscillator.connect(gain);
     gain.connect(audio.destination);
     oscillator.start(now);
-    oscillator.stop(now + 0.23);
+    oscillator.stop(now + 0.29);
     oscillator.onended = () => {
       oscillator.disconnect();
       gain.disconnect();
