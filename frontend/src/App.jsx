@@ -4,7 +4,7 @@ import ChatPanel from "./components/ChatPanel.jsx";
 import { RoomPanel } from "./components/RoomPanel.jsx";
 import VideoSearch from "./components/VideoSearch.jsx";
 import { request } from "./lib/api.js";
-import { isSeekDiscontinuity, observePlaybackDrift, planPlaybackSync, planSmoothDriftCorrection, playbackPositionAt, PLAYER_STATE, shouldSuppressLoadCommand } from "./lib/playbackSync.js";
+import { isSeekDiscontinuity, observePlaybackDrift, planPlaybackSync, playbackPositionAt, PLAYER_STATE, shouldSuppressLoadCommand } from "./lib/playbackSync.js";
 import { getPlaybackClientId, nextPlaybackClientSequence } from "./lib/playbackClient.js";
 import { clearSearchHistory } from "./lib/searchHistory.js";
 import { updateServerClockEstimate } from "./lib/serverClock.js";
@@ -486,6 +486,14 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [toast, setToast] = useState("");
   const [playerReady, setPlayerReady] = useState(false);
+  const [playerProgress, setPlayerProgress] = useState({ current: 0, duration: 0, playing: false });
+  const [playerSettingsOpen, setPlayerSettingsOpen] = useState(false);
+  const [playerQuality, setPlayerQuality] = useState("default");
+  const [playerCaptions, setPlayerCaptions] = useState(false);
+  const [seekDraft, setSeekDraft] = useState(0);
+  const [seeking, setSeeking] = useState(false);
+  const seekInputRef = useRef(null);
+  const videoWrapRef = useRef(null);
   const [reconnectPrompt, setReconnectPrompt] = useState(null);
   const [roomBusy, setRoomBusy] = useState(false);
   const [endConfirmationOpen, setEndConfirmationOpen] = useState(false);
@@ -513,7 +521,6 @@ export default function App() {
   const lastAutoplayNoticeAtRef = useRef(0);
   const lastDriftCorrectionAtRef = useRef(0);
   const driftCandidateRef = useRef(null);
-  const driftRateCorrectionRef = useRef(null);
   const lastRateCommandRef = useRef(null);
   const lastAppliedSeekRevisionRef = useRef(null);
   const playbackLogRef = useRef(() => {});
@@ -722,11 +729,12 @@ export default function App() {
         width: "100%",
         height: "100%",
         videoId: "",
-        playerVars: { controls: 1, disablekb: 0, fs: 1, playsinline: 1, rel: 0, iv_load_policy: 3, origin: location.origin },
+        playerVars: { controls: 0, disablekb: 1, fs: 0, playsinline: 1, rel: 0, iv_load_policy: 3, origin: location.origin },
         events: {
           onReady: () => {
             if (!active) return;
             playerReadyRef.current = true;
+            player.setPlaybackRate?.(1);
             setPlayerReady(true);
           },
           onStateChange: (event) => {
@@ -754,7 +762,7 @@ export default function App() {
                 sessionId: authoritative.sessionId,
                 time: player.getDuration?.() || player.getCurrentTime?.() || 0,
                 playing: false,
-                playbackRate: Number(player.getPlaybackRate?.()) || 1,
+                playbackRate: 1,
               });
               return;
             }
@@ -763,25 +771,12 @@ export default function App() {
               sessionId: authoritative.sessionId,
               time: player.getCurrentTime?.() || 0,
               playing,
-              playbackRate: Number(player.getPlaybackRate?.()) || 1,
+              playbackRate: 1,
             });
           },
-          onPlaybackRateChange: (event) => {
-            if (!active || !canControlRef.current) return;
-            const activeRoom = roomRef.current;
-            const authoritative = activeRoom?.playback;
-            const actualVideoId = player.getVideoData?.()?.video_id || "";
-            if (!authoritative?.videoId || actualVideoId !== authoritative.videoId ||
-                (authoritative.sessionId && lastAppliedSessionRef.current !== authoritative.sessionId)) return;
-            if (Math.abs((Number(player.getPlaybackRate?.()) || 1) - (Number(event.data) || 1)) > 0.01) return;
-            if (Math.abs((Number(event.data) || 1) - (Number(authoritative.playbackRate) || 1)) < 0.01) return;
-            playbackActionRef.current?.("rate", {
-              videoId: authoritative.videoId,
-              sessionId: authoritative.sessionId,
-              time: player.getCurrentTime?.() || 0,
-              playing: player.getPlayerState?.() === PLAYER_STATE.PLAYING,
-              playbackRate: Number(event.data) || 1,
-            });
+          onPlaybackRateChange: () => {
+            if (active && Math.abs((Number(player.getPlaybackRate?.()) || 1) - 1) > 0.01)
+              player.setPlaybackRate?.(1);
           },
           onAutoplayBlocked: () => {
             if (active && Date.now() - lastAutoplayNoticeAtRef.current > 15000) {
@@ -908,23 +903,6 @@ export default function App() {
         canCorrect: !canControlRef.current,
       });
       driftCandidateRef.current = driftObservation.candidate;
-      const baseRate = Number(playback.playbackRate) || 1;
-      // Keep followers at YouTube's shared playback rate. Automatic rate
-      // changes made their video feel as though it was speeding up or slowing down.
-      const canSmoothCorrect = false;
-      const previousRateCorrection = driftRateCorrectionRef.current;
-      const rateCorrection = planSmoothDriftCorrection({
-        drift: playbackPositionAt(playback, syncNow + serverClockOffset.current) - local.currentTime,
-        baseRate,
-        availableRates: player.getAvailablePlaybackRates?.() || [baseRate],
-        active: previousRateCorrection?.sessionId === playback.sessionId &&
-          previousRateCorrection?.baseRate === baseRate,
-        confirmed: driftObservation.confirmed,
-        allowed: canSmoothCorrect,
-      });
-      driftRateCorrectionRef.current = rateCorrection.active
-        ? { sessionId: playback.sessionId, baseRate, rate: rateCorrection.rate }
-        : null;
       const commands = planPlaybackSync({
         playback,
         local,
@@ -933,8 +911,6 @@ export default function App() {
         lastDriftCorrectionAt: lastDriftCorrectionAtRef.current,
         driftCorrectionConfirmed: driftObservation.confirmed,
         canCorrectDrift: !canControlRef.current,
-        driftCorrectionRate: rateCorrection.active ? rateCorrection.rate : null,
-        smoothCorrectionAvailable: rateCorrection.available,
         lastAppliedSeekRevision: lastAppliedSeekRevisionRef.current,
         applyExplicitSeek: !canControlRef.current || playback.updatedBy !== activeRoom.userId,
         isController: canControlRef.current && local.videoId === playback.videoId &&
@@ -958,7 +934,6 @@ export default function App() {
           lastAppliedSessionRef.current = command.sessionId;
           lastAppliedSeekRevisionRef.current = playback.revision;
           driftCandidateRef.current = null;
-          driftRateCorrectionRef.current = null;
           lastRateCommandRef.current = null;
           if (lastAppliedSessionRef.current !== sessionObservedPlayingRef.current)
             sessionObservedPlayingRef.current = null;
@@ -973,16 +948,7 @@ export default function App() {
             controllerId: activeRoom.activePlaybackControllerId,
           });
           player[method]?.({ videoId: command.videoId, startSeconds: command.startSeconds });
-          if (command.playbackRate !== 1) {
-            window.setTimeout(() => {
-              const latestPlayback = roomRef.current?.playback;
-              if (playerRef.current === player &&
-                  latestPlayback?.sessionId === command.sessionId &&
-                  latestPlayback.revision === playback.revision &&
-                  Number(latestPlayback.playbackRate) === command.playbackRate)
-                player.setPlaybackRate?.(command.playbackRate);
-            }, 500);
-          }
+          player.setPlaybackRate?.(1);
         } else if (command.type === "play") {
           const lastCommand = lastTransportCommandRef.current;
           if (lastCommand?.type === "play" && lastCommand.sessionId === playback.sessionId && Date.now() - lastCommand.at < 8000) continue;
@@ -1053,6 +1019,65 @@ export default function App() {
       if (syncPlaybackRef.current === synchronize) syncPlaybackRef.current = null;
     };
   }, [playerReady, room?.id]);
+
+  useEffect(() => {
+    if (!playerReady || !room?.id) return undefined;
+    const refreshProgress = () => {
+      const player = playerRef.current;
+      if (!player) return;
+      setPlayerProgress({
+        current: Number(player.getCurrentTime?.()) || 0,
+        duration: Number(player.getDuration?.()) || 0,
+        playing: player.getPlayerState?.() === PLAYER_STATE.PLAYING,
+      });
+      if (!seeking) setSeekDraft(Number(player.getCurrentTime?.()) || 0);
+    };
+    refreshProgress();
+    const timer = window.setInterval(refreshProgress, 250);
+    return () => window.clearInterval(timer);
+  }, [playerReady, room?.id, seeking]);
+
+  const seekPlayerTo = (seconds) => {
+    const player = playerRef.current;
+    const playback = roomRef.current?.playback;
+    if (!canControlRef.current || !player || !playback?.videoId || !Number.isFinite(seconds)) return;
+    const target = Math.max(0, Math.min(seconds, player.getDuration?.() || seconds));
+    lastDriftCorrectionAtRef.current = Date.now();
+    playerSampleRef.current = null;
+    player.seekTo?.(target, true);
+    playbackActionRef.current?.("seek", {
+      videoId: playback.videoId,
+      sessionId: playback.sessionId,
+      time: target,
+      playing: player.getPlayerState?.() === PLAYER_STATE.PLAYING,
+      playbackRate: 1,
+    });
+  };
+  const formatPlayerTime = (seconds) => {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  };
+  const seekToTimestamp = () => {
+    const value = seekInputRef.current?.value?.trim() || "";
+    const parts = value.split(":").map(Number);
+    if (!parts.length || parts.length > 3 || parts.some((part) => !Number.isFinite(part) || part < 0)) return;
+    const seconds = parts.reduce((total, part) => total * 60 + part, 0);
+    seekPlayerTo(seconds);
+  };
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) document.exitFullscreen?.();
+    else videoWrapRef.current?.requestFullscreen?.();
+  };
+  const toggleCaptions = () => {
+    const player = playerRef.current;
+    if (!player) return;
+    if (playerCaptions) player.unloadModule?.("captions");
+    else {
+      player.loadModule?.("captions");
+      player.setOption?.("captions", "track", {});
+    }
+    setPlayerCaptions((enabled) => !enabled);
+  };
 
   useEffect(() => {
     if (!playerReady || !room?.id) return undefined;
@@ -1525,7 +1550,7 @@ export default function App() {
                 <button className="mobile-room-action leave" onClick={leaveRoom}>{isHost ? "End" : "Leave"}</button>
               </div>
             )}
-            <div className="video-wrap">
+            <div className="video-wrap" ref={videoWrapRef}>
               <div className="yt-mount" ref={playerMountRef} />
               {state?.videoId && !canControl && <div className="player-control-shield" aria-hidden="true" />}
               {!state?.videoId && (
@@ -1538,6 +1563,52 @@ export default function App() {
                 </div>
               )}
             </div>
+            {state?.videoId && <div className="shared-player-controls">
+              <div className="player-progress-row">
+                <span>{formatPlayerTime(playerProgress.current)}</span>
+                {canControl ? <input
+                  className="player-progress"
+                  type="range"
+                  min="0"
+                  max={Math.max(playerProgress.duration, 1)}
+                  step="0.1"
+                  value={Math.min(seekDraft, playerProgress.duration || seekDraft)}
+                  aria-label="Video progress and seek"
+                  style={{ "--progress": `${playerProgress.duration ? (seekDraft / playerProgress.duration) * 100 : 0}%` }}
+                  onPointerDown={() => setSeeking(true)}
+                  onChange={(event) => setSeekDraft(Number(event.target.value))}
+                  onPointerUp={() => { seekPlayerTo(seekDraft); setSeeking(false); }}
+                  onKeyUp={() => { seekPlayerTo(seekDraft); setSeeking(false); }}
+                  onBlur={() => { if (seeking) { seekPlayerTo(seekDraft); setSeeking(false); } }}
+                /> : <div className="player-progress-view" aria-label="Video progress">
+                  <span style={{ width: `${playerProgress.duration ? Math.min(100, playerProgress.current / playerProgress.duration * 100) : 0}%` }} />
+                </div>}
+                <span>{formatPlayerTime(playerProgress.duration)}</span>
+              </div>
+              <div className="player-control-row">
+                {canControl ? <button className="player-icon-button player-play-button" aria-label={playerProgress.playing ? "Pause" : "Play"} title={playerProgress.playing ? "Pause" : "Play"} onClick={() => {
+                  const player = playerRef.current;
+                  if (playerProgress.playing) player?.pauseVideo?.(); else player?.playVideo?.();
+                }}>{playerProgress.playing ? "Ⅱ" : "▶"}</button> : <span className="player-control-spacer" />}
+                {canControl && <div className="timestamp-seek">
+                  <input ref={seekInputRef} type="text" inputMode="numeric" placeholder="mm:ss" aria-label="Seek to timestamp" onKeyDown={(event) => { if (event.key === "Enter") seekToTimestamp(); }} />
+                  <button onClick={seekToTimestamp} title="Seek to timestamp">Go</button>
+                </div>}
+                <div className="player-control-actions">
+                  <div className="player-settings-wrap">
+                    <button className="player-icon-button" aria-label="YouTube settings" title="YouTube settings" onClick={() => setPlayerSettingsOpen((open) => !open)}>⚙</button>
+                    {playerSettingsOpen && <div className="player-settings-menu">
+                      <label>Quality<select value={playerQuality} onChange={(event) => { setPlayerQuality(event.target.value); if (event.target.value === "default") playerRef.current?.setPlaybackQuality?.("default"); else playerRef.current?.setPlaybackQuality?.(event.target.value); }}>
+                        <option value="default">Auto</option>
+                        {(playerRef.current?.getAvailableQualityLevels?.() || []).filter((quality) => quality !== "auto").map((quality) => <option key={quality} value={quality}>{quality.replace("p", "p")}</option>)}
+                      </select></label>
+                      <button className="player-caption-toggle" aria-pressed={playerCaptions} onClick={toggleCaptions}>Captions {playerCaptions ? "On" : "Off"}</button>
+                    </div>}
+                  </div>
+                  <button className="player-icon-button" aria-label="Fullscreen" title="Fullscreen" onClick={toggleFullscreen}>⛶</button>
+                </div>
+              </div>
+            </div>}
             {!isMobilePortrait && <div className={`landscape-search-panel${mobilePanelTab === "search" ? " mobile-panel-active" : ""}`}>
               {canControl ? <VideoSearch
                 canControl={canControl}

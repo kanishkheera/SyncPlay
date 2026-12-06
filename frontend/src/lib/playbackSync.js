@@ -30,7 +30,7 @@ export function playbackPositionAt(playback, serverNow) {
   const elapsed = playback.playing
     ? Math.max(0, (serverNow - Number(playback.updatedAt || serverNow)) / 1000)
     : 0;
-  return Math.max(0, Number(playback.time) || 0) + elapsed * (Number(playback.playbackRate) || 1);
+  return Math.max(0, Number(playback.time) || 0) + elapsed;
 }
 
 export function observePlaybackDrift({
@@ -115,13 +115,13 @@ export function planPlaybackSync({
       type: playback.playing ? "load" : "cue",
       videoId: playback.videoId,
       startSeconds: targetTime,
-      playbackRate: Number(playback.playbackRate) || 1,
+      playbackRate: 1,
       sessionId: playback.sessionId,
     });
     return commands;
   }
 
-  const targetRate = Number(playback.playbackRate) || 1;
+  const targetRate = 1;
   const commandedRate = driftCorrectionRate ?? targetRate;
   if (Math.abs((Number(local.playbackRate) || 1) - commandedRate) > 0.01)
     commands.push({ type: "rate", playbackRate: commandedRate });
