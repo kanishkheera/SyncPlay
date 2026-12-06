@@ -486,14 +486,6 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [toast, setToast] = useState("");
   const [playerReady, setPlayerReady] = useState(false);
-  const [playerProgress, setPlayerProgress] = useState({ current: 0, duration: 0, playing: false });
-  const [playerSettingsOpen, setPlayerSettingsOpen] = useState(false);
-  const [playerQuality, setPlayerQuality] = useState("default");
-  const [playerCaptions, setPlayerCaptions] = useState(false);
-  const [seekDraft, setSeekDraft] = useState(0);
-  const [seeking, setSeeking] = useState(false);
-  const seekInputRef = useRef(null);
-  const videoWrapRef = useRef(null);
   const [reconnectPrompt, setReconnectPrompt] = useState(null);
   const [roomBusy, setRoomBusy] = useState(false);
   const [endConfirmationOpen, setEndConfirmationOpen] = useState(false);
@@ -729,7 +721,7 @@ export default function App() {
         width: "100%",
         height: "100%",
         videoId: "",
-        playerVars: { controls: 0, disablekb: 1, fs: 0, playsinline: 1, rel: 0, iv_load_policy: 3, origin: location.origin },
+        playerVars: { controls: 1, disablekb: 0, fs: 1, playsinline: 1, rel: 0, iv_load_policy: 3, origin: location.origin },
         events: {
           onReady: () => {
             if (!active) return;
@@ -748,14 +740,30 @@ export default function App() {
             if (player.getPlayerState?.() !== event.data) return;
             const playing = event.data === PLAYER_STATE.PLAYING;
             if (playing) sessionObservedPlayingRef.current = authoritative.sessionId;
-            if (!playing && authoritative.playing && sessionObservedPlayingRef.current !== authoritative.sessionId)
+            if (canControlRef.current && !playing && authoritative.playing && sessionObservedPlayingRef.current !== authoritative.sessionId)
               return;
+            if (!canControlRef.current) {
+              // Native iframe controls remain available for local settings
+              // and fullscreen. Restore unauthorized transport changes
+              // directly, without publishing them to the room.
+              if (authoritative.playing && event.data === PLAYER_STATE.PAUSED) {
+                suppressPlayerEventRef.current = { sessionId: authoritative.sessionId, playing: true, until: Date.now() + 2000 };
+                player.playVideo?.();
+              } else if (!authoritative.playing && event.data === PLAYER_STATE.PLAYING) {
+                suppressPlayerEventRef.current = { sessionId: authoritative.sessionId, playing: false, until: Date.now() + 2000 };
+                player.pauseVideo?.();
+              } else if (event.data === PLAYER_STATE.ENDED && authoritative.playing) {
+                player.seekTo?.(playbackPositionAt(authoritative, Date.now() + serverClockOffset.current), true);
+                suppressPlayerEventRef.current = { sessionId: authoritative.sessionId, playing: true, until: Date.now() + 2000 };
+                player.playVideo?.();
+              }
+              return;
+            }
             const suppressed = suppressPlayerEventRef.current;
             if (suppressed && suppressed.sessionId === authoritative.sessionId && Date.now() < suppressed.until) {
               if (suppressed.playing === playing) suppressPlayerEventRef.current = null;
               return;
             }
-            if (!canControlRef.current) return;
             if (event.data === PLAYER_STATE.ENDED) {
               playbackActionRef.current?.("ended", {
                 videoId: authoritative.videoId,
@@ -874,7 +882,7 @@ export default function App() {
         playbackRate: Number(player.getPlaybackRate?.()) || 1,
       };
       const recentSample = playerSampleRef.current;
-      if (recentSample && recentSample.sessionId === playback.sessionId) {
+      if (canControlRef.current && recentSample && recentSample.sessionId === playback.sessionId) {
         const elapsed = (Date.now() - recentSample.at) / 1000;
         const expectedAdvance = elapsed * recentSample.playbackRate;
         const actualAdvance = local.currentTime - recentSample.time;
@@ -1003,7 +1011,6 @@ export default function App() {
             role: canControlRef.current ? "controller" : "follower",
             rate: command.playbackRate,
             roomRate: playback.playbackRate,
-            correctionActive: rateCorrection.active,
             revision: playback.revision,
             sessionId: playback.sessionId,
           });
@@ -1022,70 +1029,11 @@ export default function App() {
 
   useEffect(() => {
     if (!playerReady || !room?.id) return undefined;
-    const refreshProgress = () => {
-      const player = playerRef.current;
-      if (!player) return;
-      setPlayerProgress({
-        current: Number(player.getCurrentTime?.()) || 0,
-        duration: Number(player.getDuration?.()) || 0,
-        playing: player.getPlayerState?.() === PLAYER_STATE.PLAYING,
-      });
-      if (!seeking) setSeekDraft(Number(player.getCurrentTime?.()) || 0);
-    };
-    refreshProgress();
-    const timer = window.setInterval(refreshProgress, 250);
-    return () => window.clearInterval(timer);
-  }, [playerReady, room?.id, seeking]);
-
-  const seekPlayerTo = (seconds) => {
-    const player = playerRef.current;
-    const playback = roomRef.current?.playback;
-    if (!canControlRef.current || !player || !playback?.videoId || !Number.isFinite(seconds)) return;
-    const target = Math.max(0, Math.min(seconds, player.getDuration?.() || seconds));
-    lastDriftCorrectionAtRef.current = Date.now();
-    playerSampleRef.current = null;
-    player.seekTo?.(target, true);
-    playbackActionRef.current?.("seek", {
-      videoId: playback.videoId,
-      sessionId: playback.sessionId,
-      time: target,
-      playing: player.getPlayerState?.() === PLAYER_STATE.PLAYING,
-      playbackRate: 1,
-    });
-  };
-  const formatPlayerTime = (seconds) => {
-    const total = Math.max(0, Math.floor(Number(seconds) || 0));
-    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
-  };
-  const seekToTimestamp = () => {
-    const value = seekInputRef.current?.value?.trim() || "";
-    const parts = value.split(":").map(Number);
-    if (!parts.length || parts.length > 3 || parts.some((part) => !Number.isFinite(part) || part < 0)) return;
-    const seconds = parts.reduce((total, part) => total * 60 + part, 0);
-    seekPlayerTo(seconds);
-  };
-  const toggleFullscreen = () => {
-    if (document.fullscreenElement) document.exitFullscreen?.();
-    else videoWrapRef.current?.requestFullscreen?.();
-  };
-  const toggleCaptions = () => {
-    const player = playerRef.current;
-    if (!player) return;
-    if (playerCaptions) player.unloadModule?.("captions");
-    else {
-      player.loadModule?.("captions");
-      player.setOption?.("captions", "track", {});
-    }
-    setPlayerCaptions((enabled) => !enabled);
-  };
-
-  useEffect(() => {
-    if (!playerReady || !room?.id) return undefined;
     const timer = setInterval(() => {
       const player = playerRef.current;
       const activeRoom = roomRef.current;
       const playback = activeRoom?.playback;
-      if (!player || !playback?.videoId || !canControlRef.current ||
+      if (!player || !playback?.videoId ||
           player.getVideoData?.()?.video_id !== playback.videoId ||
           (playback.sessionId && lastAppliedSessionRef.current !== playback.sessionId)) {
         playerSampleRef.current = null;
@@ -1108,7 +1056,20 @@ export default function App() {
         // A stalled player falls behind without moving its playhead backward.
         // Only publish clear forward jumps or a real backward discontinuity;
         // otherwise local buffering would rewind the authoritative timeline.
-        if (isSeekDiscontinuity(actualAdvance, expectedAdvance)) {
+        const unauthorizedSeek = !canControlRef.current && (
+          actualAdvance < -0.5 || actualAdvance - expectedAdvance > 0.75
+        );
+        if (isSeekDiscontinuity(actualAdvance, expectedAdvance) || unauthorizedSeek) {
+          if (!canControlRef.current) {
+            // Native YouTube seeking remains available visually, but followers
+            // cannot change the shared timeline. Snap back only on a clear
+            // seek discontinuity; ordinary buffering is left to recover.
+            const target = playbackPositionAt(playback, now + serverClockOffset.current);
+            playerSampleRef.current = null;
+            lastDriftCorrectionAtRef.current = now;
+            player.seekTo?.(target, true);
+            return;
+          }
           lastDriftCorrectionAtRef.current = now;
           // The next sync tick can run before the seek request returns. Hold
           // off on correcting against the old room position during that gap.
@@ -1550,9 +1511,8 @@ export default function App() {
                 <button className="mobile-room-action leave" onClick={leaveRoom}>{isHost ? "End" : "Leave"}</button>
               </div>
             )}
-            <div className="video-wrap" ref={videoWrapRef}>
+            <div className="video-wrap">
               <div className="yt-mount" ref={playerMountRef} />
-              {state?.videoId && !canControl && <div className="player-control-shield" aria-hidden="true" />}
               {!state?.videoId && (
                 <div className="empty-player">
                   <div className="play-orb">▶</div>
@@ -1563,52 +1523,6 @@ export default function App() {
                 </div>
               )}
             </div>
-            {state?.videoId && <div className="shared-player-controls">
-              <div className="player-progress-row">
-                <span>{formatPlayerTime(playerProgress.current)}</span>
-                {canControl ? <input
-                  className="player-progress"
-                  type="range"
-                  min="0"
-                  max={Math.max(playerProgress.duration, 1)}
-                  step="0.1"
-                  value={Math.min(seekDraft, playerProgress.duration || seekDraft)}
-                  aria-label="Video progress and seek"
-                  style={{ "--progress": `${playerProgress.duration ? (seekDraft / playerProgress.duration) * 100 : 0}%` }}
-                  onPointerDown={() => setSeeking(true)}
-                  onChange={(event) => setSeekDraft(Number(event.target.value))}
-                  onPointerUp={() => { seekPlayerTo(seekDraft); setSeeking(false); }}
-                  onKeyUp={() => { seekPlayerTo(seekDraft); setSeeking(false); }}
-                  onBlur={() => { if (seeking) { seekPlayerTo(seekDraft); setSeeking(false); } }}
-                /> : <div className="player-progress-view" aria-label="Video progress">
-                  <span style={{ width: `${playerProgress.duration ? Math.min(100, playerProgress.current / playerProgress.duration * 100) : 0}%` }} />
-                </div>}
-                <span>{formatPlayerTime(playerProgress.duration)}</span>
-              </div>
-              <div className="player-control-row">
-                {canControl ? <button className="player-icon-button player-play-button" aria-label={playerProgress.playing ? "Pause" : "Play"} title={playerProgress.playing ? "Pause" : "Play"} onClick={() => {
-                  const player = playerRef.current;
-                  if (playerProgress.playing) player?.pauseVideo?.(); else player?.playVideo?.();
-                }}>{playerProgress.playing ? "Ⅱ" : "▶"}</button> : <span className="player-control-spacer" />}
-                {canControl && <div className="timestamp-seek">
-                  <input ref={seekInputRef} type="text" inputMode="numeric" placeholder="mm:ss" aria-label="Seek to timestamp" onKeyDown={(event) => { if (event.key === "Enter") seekToTimestamp(); }} />
-                  <button onClick={seekToTimestamp} title="Seek to timestamp">Go</button>
-                </div>}
-                <div className="player-control-actions">
-                  <div className="player-settings-wrap">
-                    <button className="player-icon-button" aria-label="YouTube settings" title="YouTube settings" onClick={() => setPlayerSettingsOpen((open) => !open)}>⚙</button>
-                    {playerSettingsOpen && <div className="player-settings-menu">
-                      <label>Quality<select value={playerQuality} onChange={(event) => { setPlayerQuality(event.target.value); if (event.target.value === "default") playerRef.current?.setPlaybackQuality?.("default"); else playerRef.current?.setPlaybackQuality?.(event.target.value); }}>
-                        <option value="default">Auto</option>
-                        {(playerRef.current?.getAvailableQualityLevels?.() || []).filter((quality) => quality !== "auto").map((quality) => <option key={quality} value={quality}>{quality.replace("p", "p")}</option>)}
-                      </select></label>
-                      <button className="player-caption-toggle" aria-pressed={playerCaptions} onClick={toggleCaptions}>Captions {playerCaptions ? "On" : "Off"}</button>
-                    </div>}
-                  </div>
-                  <button className="player-icon-button" aria-label="Fullscreen" title="Fullscreen" onClick={toggleFullscreen}>⛶</button>
-                </div>
-              </div>
-            </div>}
             {!isMobilePortrait && <div className={`landscape-search-panel${mobilePanelTab === "search" ? " mobile-panel-active" : ""}`}>
               {canControl ? <VideoSearch
                 canControl={canControl}
