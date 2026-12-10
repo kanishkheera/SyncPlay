@@ -228,7 +228,7 @@ async function createRoomAtomic(room) {
   }
   const result = await redis([
     "EVAL",
-    "if redis.call('exists', KEYS[1]) == 1 then return 0 end; redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2]); if ARGV[3] ~= '' then redis.call('set', KEYS[2], ARGV[3], 'EX', ARGV[4]) end; return 1",
+    "if redis.call('exists', KEYS[1]) == 1 then return 0 end; redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2]); if ARGV[3] ~= '' then redis.call('set', KEYS[2], ARGV[3], 'EX', ARGV[4]) end; redis.call('del', ARGV[5]); return 1",
     room.ownerId ? 2 : 1,
     `syncplay:room:${room.id}`,
     ...(room.ownerId ? [ownerKey] : []),
@@ -236,6 +236,7 @@ async function createRoomAtomic(room) {
     room.ownerId ? OWNER_ROOM_TTL_SECONDS : 86400,
     room.ownerId ? mapping : "",
     OWNER_ROOM_TTL_SECONDS,
+    `syncplay:messages:${room.id}`,
   ]);
   if (Number(result) !== 1) return false;
   memory.set(room.id, room);
