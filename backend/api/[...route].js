@@ -308,6 +308,11 @@ async function saveMessage(roomId, message) {
     if (room) (room.messages ||= []).unshift(message);
   }
 }
+async function clearRoomMessages(roomId) {
+  const room = memory.get(roomId);
+  if (room) room.messages = [];
+  await redis(["DEL", `syncplay:messages:${roomId}`]);
+}
 function pruneParticipants(room, now = Date.now()) {
   const departed = [];
   room.departedMembers ||= {};
@@ -680,6 +685,8 @@ export default async function handler(req, res) {
                 isHost: participant.id === existingRoom.hostId,
               }),
             );
+            existingRoom.messages = [];
+            await clearRoomMessages(existingRoom.id);
             await writeRoom(existingRoom);
             return json(res, 200, {
               room: publicRoom(existingRoom),
