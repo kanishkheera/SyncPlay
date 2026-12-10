@@ -10,6 +10,10 @@ const roomLockTails =
   (globalThis.__syncplayRoomLockTails = new Map());
 const relatedCache =
   globalThis.__syncplayRelated || (globalThis.__syncplayRelated = new Map());
+const youtubeSearchThrottle =
+  globalThis.__syncplayYoutubeSearchThrottle ||
+  (globalThis.__syncplayYoutubeSearchThrottle = new Map());
+const YOUTUBE_SEARCH_THROTTLE_MS = 2_000;
 const PRESENCE_WRITE_INTERVAL_MS = 10_000;
 const CONTROLLER_PRESENCE_TIMEOUT_MS = 60_000;
 const PRESENCE_GRACE_MS = Math.max(
@@ -579,6 +583,31 @@ export default async function handler(req, res) {
           });
           return json(res, 200, result);
         }
+      }
+      const throttleKey = `syncplay:youtube-search-throttle:${roomId}:${userId}`;
+      if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
+        const allowed = await redis([
+          "SET",
+          throttleKey,
+          "1",
+          "NX",
+          "PX",
+          YOUTUBE_SEARCH_THROTTLE_MS,
+        ]);
+        if (allowed !== "OK")
+          return json(res, 429, {
+            error: "Please wait a moment before searching again.",
+            retryAfterMs: YOUTUBE_SEARCH_THROTTLE_MS,
+          });
+      } else {
+        const now = Date.now();
+        const retryAt = youtubeSearchThrottle.get(throttleKey) || 0;
+        if (retryAt > now)
+          return json(res, 429, {
+            error: "Please wait a moment before searching again.",
+            retryAfterMs: retryAt - now,
+          });
+        youtubeSearchThrottle.set(throttleKey, now + YOUTUBE_SEARCH_THROTTLE_MS);
       }
       const params = new URLSearchParams({
         part: "snippet",

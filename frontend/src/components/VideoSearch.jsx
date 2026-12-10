@@ -58,7 +58,10 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
     const cached = cache[cacheKey];
     if (cached && Date.now() - cached.savedAt < 30 * 24 * 60 * 60 * 1000) {
       if (id !== requestId.current) return;
-      const results = cached.data.videos || [];
+      const cachedVideos = cached.data.videos || [];
+      const results = mode.type === "related"
+        ? cachedVideos.filter((video) => video.videoId !== mode.videoId)
+        : cachedVideos;
       setVideos((current) => append ? [...current, ...results.filter((v) => !current.some((item) => item.videoId === v.videoId))] : results);
       setNextPageToken(cached.data.nextPageToken || "");
       setLoading(false);
@@ -72,7 +75,10 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
       if (id !== requestId.current) return;
       cache[cacheKey] = { data, savedAt: Date.now() };
       writeStorage(CACHE_KEY, cache);
-      const results = data.videos || [];
+      const responseVideos = data.videos || [];
+      const results = mode.type === "related"
+        ? responseVideos.filter((video) => video.videoId !== mode.videoId)
+        : responseVideos;
       setVideos((current) =>
         append
           ? [
@@ -108,7 +114,7 @@ export default function VideoSearch({ canControl, playerReady = true, isHost, cu
     }
     const mode = { type: "related", videoId: currentVideoId, query: currentVideoTitle || "music" };
     modeRef.current = mode;
-    setHeading("More like this song");
+    setHeading("Related videos");
     setVideos([]);
     setNextPageToken("");
     loadPage({ mode });
